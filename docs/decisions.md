@@ -48,3 +48,28 @@ This file records decisions made where `SPEC.md` left implementation details ope
 ### 10. Zero unapproved dependencies
 - **Decision:** Added only crates listed in `SPEC.md` section 2 (`siphasher` in `protocol`, `windows` in `receiver`, none in `control` or `app`; CLI args parsed with `std::env::args` and Ctrl+C handled via `windows` `SetConsoleCtrlHandler`). On Android, implemented SipHash-2-4 directly in pure Kotlin (`PacketWriter.kt`) with only standard JDK/Android SDK + `expo-modules-core` and `junit:junit:4.13.2` (`testImplementation` only, matching `expo-secure-store` / `expo-camera`).
 - **Why:** Strictly enforces "Use only dependencies listed in spec section 2. Ask before adding others."
+
+---
+
+## M1 Decisions
+
+### 11. Preserving `last_seq` across 500 ms failsafe timeouts (strict replay rejection)
+- **Decision:** Split `SessionState` tracking into `seq_initialized` (monotonic across the receiver's lifetime) and `motion_synced` (reset on 500 ms failsafe timeout). On failsafe timeout, `on_failsafe_timeout()` returns the held button bitmask for `SendInput` release and clears `motion_synced`, but **preserves `last_seq`**. On Android, `InputEngine.nextInputSeq()` is process-monotonic across reconnects.
+- **Why:** Guarantees replaying any captured packet is rejected even after an idle gap > 500 ms, while preventing cursor jumps on the first genuinely fresh packet after failsafe. (In M3, new authenticated sessions will reset `SessionState` cleanly when a fresh session key is negotiated.)
+
+### 12. Failsafe enforcement during continuous echo traffic
+- **Decision:** Check `maybe_trigger_failsafe` not only on socket read timeout, but also on incoming `EchoRequest` and `Input` packets.
+- **Why:** Because the phone sends 100 Hz echo probes on the same UDP socket, `recv_from` wakes every 10 ms and would otherwise never hit the 500 ms read timeout if input packets stopped while echo continued.
+
+### 13. Single batched `SendInput` per packet with PC-side fractional sensitivity accumulator
+- **Decision:** `WindowsSendInputInjector` builds all keyboard scancode events (`KEYEVENTF_SCANCODE` + `KEYEVENTF_EXTENDEDKEY` for `0xE0xx`), mouse button transitions, relative mouse motion, and wheel ticks into a stack-allocated `[INPUT; 64]` buffer and executes **one** `SendInput` syscall per packet. Mouse deltas are scaled on the PC by `--sensitivity` with a `f32` fractional remainder accumulator (`rem_x`, `rem_y`) so sub-pixel motion is never dropped.
+- **Why:** Complies with SPEC section 4 rule 5 and section 9 ("one `SendInput` call (batched) ... per packet", zero allocations on the receiver thread).
+
+### 14. Debug-only fault injection flags
+- **Decision:** Added `--drop-pct`, `--dup-pct`, and `--reorder-pct` behind `#[cfg(debug_assertions)]` using a stack-only `xorshift64` PRNG in `receiver_loop`. Fault injection applies to `Input` packets only (leaving echo telemetry intact) and compiles out completely in `--release` builds.
+- **Why:** Implements SPEC section 11 fault injection and M1's 30% packet-drop verification without adding any runtime cost or external PRNG crate.
+
+### 15. M1 hardcoded native controls & Android instrumented test
+- **Decision:** Kept dynamic JSON layouts out of M1 (reserved for M2) and rendered hardcoded `W/A/S/D`, `SPACE`, `LMB`, `RMB`, and a relative mouse drag pad directly in `ControllerView.kt` using preallocated arrays and `requestUnbufferedDispatch` + historical samples. Added `PacketWriterInstrumentedTest.kt` using SDK 58's `androidx.test.ext:junit:1.3.0` and `androidx.test:runner:1.7.0` (`androidTestImplementation` only).
+- **Why:** Enables immediate end-to-end PC keyboard/mouse injection and 30%-loss testing on real hardware while strictly staying within Milestone M1 scope.
+

@@ -310,10 +310,15 @@ pub struct InputDelta {
 }
 
 /// Lock-free / allocation-free session tracker for wrapping `seq` and cumulative counters.
-/// On the first valid input packet of a session, emits zero motion deltas to avoid cursor jumps.
+///
+/// - On the first valid input packet (or first fresh packet after a 500 ms failsafe timeout),
+///   syncs cumulative counters with **zero** motion delta to prevent cursor jumps.
+/// - Preserves `last_seq` across failsafe timeouts so replaying any previously captured
+///   packet from the session is always rejected.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionState {
-    initialized: bool,
+    seq_initialized: bool,
+    motion_synced: bool,
     last_seq: u16,
     last_buttons: u64,
     last_mouse_x: i32,
@@ -328,7 +333,8 @@ impl SessionState {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            initialized: false,
+            seq_initialized: false,
+            motion_synced: false,
             last_seq: 0,
             last_buttons: 0,
             last_mouse_x: 0,
@@ -340,23 +346,35 @@ impl SessionState {
         }
     }
 
-    /// Reset session state (e.g., after 500 ms failsafe timeout).
+    /// Trigger the 500 ms failsafe: clear held buttons and motion baseline while keeping
+    /// `last_seq` intact so captured packets cannot be replayed after an idle gap.
+    /// Returns the bitmask of buttons that were held and must now be released.
+    #[inline]
+    pub fn on_failsafe_timeout(&mut self) -> u64 {
+        let held = self.last_buttons;
+        self.last_buttons = 0;
+        self.motion_synced = false;
+        held
+    }
+
+    /// Full reset (used only when starting a brand-new authenticated session/key).
     #[inline]
     pub fn reset(&mut self) {
-        self.initialized = false;
+        self.seq_initialized = false;
+        self.motion_synced = false;
         self.last_buttons = 0;
     }
 
-    /// Apply an input packet. Returns `None` if `seq` is stale/duplicate.
-    /// On the first valid packet of a session, motion deltas are zero and initial button
-    /// presses are reflected in `buttons_pressed`.
+    /// Apply an input packet. Returns `None` if `seq` is stale/duplicate (replay rejected).
+    /// On the first valid packet (or first packet after failsafe), motion deltas are zero
+    /// and any pressed bits appear in `buttons_pressed`.
     #[inline]
     pub fn apply_input(&mut self, pkt: &Packet) -> Option<InputDelta> {
-        if self.initialized && !is_seq_fresh(pkt.seq, self.last_seq) {
+        if self.seq_initialized && !is_seq_fresh(pkt.seq, self.last_seq) {
             return None;
         }
 
-        let delta = if !self.initialized {
+        let delta = if !self.motion_synced {
             InputDelta {
                 mouse_dx: 0,
                 mouse_dy: 0,
@@ -381,7 +399,8 @@ impl SessionState {
             }
         };
 
-        self.initialized = true;
+        self.seq_initialized = true;
+        self.motion_synced = true;
         self.last_seq = pkt.seq;
         self.last_buttons = pkt.buttons;
         self.last_mouse_x = pkt.mouse_x;
@@ -397,6 +416,11 @@ impl SessionState {
     #[inline]
     pub const fn last_buttons(&self) -> u64 {
         self.last_buttons
+    }
+
+    #[inline]
+    pub const fn is_fresh(&self, seq: u16) -> bool {
+        !self.seq_initialized || is_seq_fresh(seq, self.last_seq)
     }
 }
 
@@ -680,6 +704,64 @@ mod tests {
             ..p1
         };
         assert_eq!(session.apply_input(&stale), None);
+    }
+
+    #[test]
+    fn failsafe_releases_held_buttons_and_still_rejects_replays() {
+        let mut session = SessionState::new();
+        let w_bit = 1u64 << buttons::name_to_bit("KeyW").unwrap();
+        let lmb_bit = 1u64 << buttons::MOUSE_LEFT;
+
+        let p1 = Packet {
+            seq: 50,
+            buttons: w_bit | lmb_bit,
+            mouse_x: 100,
+            mouse_y: -50,
+            ..Packet::default()
+        };
+        let d1 = session.apply_input(&p1).expect("p1 accepted");
+        assert_eq!(d1.buttons_pressed, w_bit | lmb_bit);
+        assert_eq!(d1.mouse_dx, 0);
+
+        // Failsafe triggers after 500 ms idle: returns held buttons and clears motion sync
+        let released = session.on_failsafe_timeout();
+        assert_eq!(released, w_bit | lmb_bit);
+        assert_eq!(session.last_buttons(), 0);
+
+        // Replaying captured packet p1 (or older seq) MUST still be rejected after failsafe
+        assert_eq!(session.apply_input(&p1), None);
+        assert_eq!(
+            session.apply_input(&Packet { seq: 49, ..p1 }),
+            None
+        );
+
+        // Next genuinely fresh packet after failsafe is accepted with zero cursor jump
+        let p2 = Packet {
+            seq: 51,
+            buttons: w_bit,
+            mouse_x: 9999,
+            mouse_y: -8888,
+            ..Packet::default()
+        };
+        let d2 = session.apply_input(&p2).expect("fresh p2 accepted");
+        assert_eq!(d2.mouse_dx, 0);
+        assert_eq!(d2.mouse_dy, 0);
+        assert_eq!(d2.buttons_pressed, w_bit);
+        assert_eq!(d2.buttons_released, 0);
+
+        // Subsequent packet resumes normal cumulative deltas
+        let p3 = Packet {
+            seq: 52,
+            buttons: 0,
+            mouse_x: 10010,
+            mouse_y: -8895,
+            ..Packet::default()
+        };
+        let d3 = session.apply_input(&p3).expect("p3 accepted");
+        assert_eq!(d3.mouse_dx, 11);
+        assert_eq!(d3.mouse_dy, -7);
+        assert_eq!(d3.buttons_pressed, 0);
+        assert_eq!(d3.buttons_released, w_bit);
     }
 
     #[test]

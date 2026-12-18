@@ -1,4 +1,4 @@
-//! Low-latency UDP receiver hot path for MobilePad PC companion.
+//! Low-latency UDP receiver hot path + batched `SendInput` injection for MobilePad PC companion.
 //!
 //! Hard rules enforced in `receiver_loop`:
 //! - No logging or string formatting.
@@ -6,6 +6,8 @@
 //! - No locks or blocking synchronization.
 //! - Echo replies (`0x2` -> `0x3`) are sent immediately on the receiver thread.
 //! - Dedicated OS thread raised to `THREAD_PRIORITY_TIME_CRITICAL` with `timeBeginPeriod(1)`.
+
+pub mod inject;
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -18,18 +20,90 @@ use protocol::{
     encode_into, parse, Packet, PacketType, SessionKey, SessionState, PACKET_SIZE,
 };
 
+pub use inject::{InjectionSettings, InputInjector, NoopInjector};
+#[cfg(windows)]
+pub use inject::WindowsSendInputInjector;
+
 #[cfg(debug_assertions)]
 use std::cell::UnsafeCell;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicUsize;
 
-/// Failsafe idle timeout from SPEC section 5/9.
+/// Failsafe idle timeout from SPEC sections 5 & 9.
 pub const FAILSAFE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Debug-only fault injection settings (SPEC section 11). Compiled out in `--release`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy)]
+pub struct FaultInjectionConfig {
+    /// Percentage (`0..=100`) of valid input packets randomly dropped.
+    pub drop_pct: u8,
+    /// Percentage (`0..=100`) of valid input packets duplicated to test replay/stale filtering.
+    pub dup_pct: u8,
+    /// Percentage (`0..=100`) of valid input packets delayed by 1 packet to test out-of-order filtering.
+    pub reorder_pct: u8,
+    /// Deterministic PRNG seed (non-zero).
+    pub seed: u64,
+}
+
+#[cfg(debug_assertions)]
+impl Default for FaultInjectionConfig {
+    fn default() -> Self {
+        Self {
+            drop_pct: 0,
+            dup_pct: 0,
+            reorder_pct: 0,
+            seed: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl FaultInjectionConfig {
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.drop_pct > 0 || self.dup_pct > 0 || self.reorder_pct > 0
+    }
+}
+
+/// Fast zero-alloc xorshift64 PRNG for debug-only fault injection.
+#[cfg(debug_assertions)]
+struct XorShift64(u64);
+
+#[cfg(debug_assertions)]
+impl XorShift64 {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    #[inline]
+    fn roll_pct(&mut self, pct: u8) -> bool {
+        if pct == 0 {
+            return false;
+        }
+        if pct >= 100 {
+            return true;
+        }
+        (self.next_u64() % 100) < (pct as u64)
+    }
+}
 
 /// Lock-free atomic statistics updated by the receiver hot path and read off-thread.
 #[derive(Default)]
 pub struct ReceiverStats {
     pub input_packets: AtomicU64,
+    pub injected_events: AtomicU64,
     pub echo_replies: AtomicU64,
     pub invalid_packets: AtomicU64,
     pub stale_packets: AtomicU64,
@@ -39,6 +113,12 @@ pub struct ReceiverStats {
     pub priority_elevated: AtomicBool,
     pub timer_period_set: AtomicBool,
     #[cfg(debug_assertions)]
+    pub fault_dropped: AtomicU64,
+    #[cfg(debug_assertions)]
+    pub fault_duplicated: AtomicU64,
+    #[cfg(debug_assertions)]
+    pub fault_reordered: AtomicU64,
+    #[cfg(debug_assertions)]
     pub debug_ring_dropped: AtomicU64,
 }
 
@@ -46,6 +126,7 @@ pub struct ReceiverStats {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReceiverStatsSnapshot {
     pub input_packets: u64,
+    pub injected_events: u64,
     pub echo_replies: u64,
     pub invalid_packets: u64,
     pub stale_packets: u64,
@@ -54,12 +135,19 @@ pub struct ReceiverStatsSnapshot {
     pub last_seq: u16,
     pub priority_elevated: bool,
     pub timer_period_set: bool,
+    #[cfg(debug_assertions)]
+    pub fault_dropped: u64,
+    #[cfg(debug_assertions)]
+    pub fault_duplicated: u64,
+    #[cfg(debug_assertions)]
+    pub fault_reordered: u64,
 }
 
 impl ReceiverStats {
     pub fn snapshot(&self) -> ReceiverStatsSnapshot {
         ReceiverStatsSnapshot {
             input_packets: self.input_packets.load(Ordering::Relaxed),
+            injected_events: self.injected_events.load(Ordering::Relaxed),
             echo_replies: self.echo_replies.load(Ordering::Relaxed),
             invalid_packets: self.invalid_packets.load(Ordering::Relaxed),
             stale_packets: self.stale_packets.load(Ordering::Relaxed),
@@ -68,6 +156,12 @@ impl ReceiverStats {
             last_seq: self.last_seq.load(Ordering::Relaxed),
             priority_elevated: self.priority_elevated.load(Ordering::Relaxed),
             timer_period_set: self.timer_period_set.load(Ordering::Relaxed),
+            #[cfg(debug_assertions)]
+            fault_dropped: self.fault_dropped.load(Ordering::Relaxed),
+            #[cfg(debug_assertions)]
+            fault_duplicated: self.fault_duplicated.load(Ordering::Relaxed),
+            #[cfg(debug_assertions)]
+            fault_reordered: self.fault_reordered.load(Ordering::Relaxed),
         }
     }
 }
@@ -103,9 +197,6 @@ pub mod debug_ring {
         tail: AtomicUsize,
     }
 
-    // Safety: RingInner is only ever accessed through a single DebugRingProducer
-    // (writing at `tail`) and a single DebugRingConsumer (reading at `head`),
-    // synchronized with Acquire/Release atomics.
     unsafe impl Sync for RingInner {}
 
     pub struct DebugRingProducer {
@@ -116,7 +207,6 @@ pub mod debug_ring {
         inner: Arc<RingInner>,
     }
 
-    // Safety: Single-producer / single-consumer split guarantees unique ownership of each end.
     unsafe impl Send for DebugRingProducer {}
     unsafe impl Send for DebugRingConsumer {}
 
@@ -136,7 +226,6 @@ pub mod debug_ring {
     }
 
     impl DebugRingProducer {
-        /// Lock-free, allocation-free push. Returns `false` if full (drops newest).
         #[inline]
         pub fn try_push(&self, ev: DebugPacketEvent) -> bool {
             let tail = self.inner.tail.load(Ordering::Relaxed);
@@ -144,7 +233,6 @@ pub mod debug_ring {
             if tail.wrapping_sub(head) >= RING_CAP {
                 return false;
             }
-            // Safety: `tail & RING_MASK` is strictly owned by the producer until `tail` advances.
             unsafe {
                 *self.inner.slots[tail & RING_MASK].get() = ev;
             }
@@ -154,7 +242,6 @@ pub mod debug_ring {
     }
 
     impl DebugRingConsumer {
-        /// Lock-free pop called off the hot path by the debug printer thread.
         #[inline]
         pub fn try_pop(&self) -> Option<DebugPacketEvent> {
             let head = self.inner.head.load(Ordering::Relaxed);
@@ -162,7 +249,6 @@ pub mod debug_ring {
             if head == tail {
                 return None;
             }
-            // Safety: `head & RING_MASK` is immutable for the producer until `head` advances.
             let ev = unsafe { *self.inner.slots[head & RING_MASK].get() };
             self.inner.head.store(head.wrapping_add(1), Ordering::Release);
             Some(ev)
@@ -222,6 +308,23 @@ fn elevate_current_thread_priority() -> bool {
 pub struct ReceiverConfig {
     pub bind_addr: SocketAddr,
     pub key: SessionKey,
+    pub inject: bool,
+    pub settings: InjectionSettings,
+    #[cfg(debug_assertions)]
+    pub fault: FaultInjectionConfig,
+}
+
+impl ReceiverConfig {
+    pub fn new(bind_addr: SocketAddr, key: SessionKey) -> Self {
+        Self {
+            bind_addr,
+            key,
+            inject: true,
+            settings: InjectionSettings::default(),
+            #[cfg(debug_assertions)]
+            fault: FaultInjectionConfig::default(),
+        }
+    }
 }
 
 /// Handle to a running UDP receiver thread.
@@ -235,8 +338,25 @@ pub struct UdpReceiver {
 }
 
 impl UdpReceiver {
-    /// Bind the UDP socket and spawn the dedicated `TIME_CRITICAL` receiver thread.
+    /// Bind the UDP socket and spawn the dedicated `TIME_CRITICAL` receiver thread
+    /// using Windows `SendInput` (when `config.inject == true`) or [`NoopInjector`].
     pub fn start(config: ReceiverConfig) -> io::Result<Self> {
+        #[cfg(windows)]
+        if config.inject {
+            return Self::start_with_injector(
+                config,
+                WindowsSendInputInjector::new(config.settings),
+            );
+        }
+        Self::start_with_injector(config, NoopInjector)
+    }
+
+    /// Bind the UDP socket and spawn the dedicated `TIME_CRITICAL` receiver thread
+    /// with a caller-supplied [`InputInjector`] (used by tests and custom backends).
+    pub fn start_with_injector<I: InputInjector>(
+        config: ReceiverConfig,
+        injector: I,
+    ) -> io::Result<Self> {
         let socket = UdpSocket::bind(config.bind_addr)?;
         socket.set_read_timeout(Some(FAILSAFE_TIMEOUT))?;
         let local_addr = socket.local_addr()?;
@@ -250,6 +370,8 @@ impl UdpReceiver {
         let thread_stop = Arc::clone(&stop);
         let thread_stats = Arc::clone(&stats);
         let key = config.key;
+        #[cfg(debug_assertions)]
+        let fault = config.fault;
 
         let join_handle = thread::Builder::new()
             .name("mobilepad-rx".to_string())
@@ -267,8 +389,11 @@ impl UdpReceiver {
                 receiver_loop(
                     socket,
                     key,
+                    injector,
                     &thread_stop,
                     &thread_stats,
+                    #[cfg(debug_assertions)]
+                    fault,
                     #[cfg(debug_assertions)]
                     debug_tx,
                 );
@@ -296,16 +421,15 @@ impl UdpReceiver {
         Arc::clone(&self.stop)
     }
 
-    /// Take the debug packet consumer (debug builds only).
     #[cfg(debug_assertions)]
     pub fn take_debug_consumer(&mut self) -> Option<debug_ring::DebugRingConsumer> {
         self.debug_rx.take()
     }
 
-    /// Signal the receiver thread to stop and wait for it to finish.
+    /// Signal the receiver thread to stop, wake `recv_from`, and wait for clean shutdown
+    /// (which also releases any held keys/mouse buttons).
     pub fn stop_and_join(mut self) {
         self.stop.store(true, Ordering::Release);
-        // Send a tiny wake datagram to localhost if bound to a reachable address so recv_from unblocks promptly.
         if let Ok(wake) = UdpSocket::bind("127.0.0.1:0") {
             let target = SocketAddr::from(([127, 0, 0, 1], self.local_addr.port()));
             let _ = wake.send_to(&[0u8; 1], target);
@@ -325,17 +449,108 @@ impl Drop for UdpReceiver {
     }
 }
 
-/// Hot-path UDP receive loop.
+#[inline]
+fn handle_echo_request(
+    socket: &UdpSocket,
+    key: &SessionKey,
+    pkt: &Packet,
+    src: SocketAddr,
+    reply_buf: &mut [u8; PACKET_SIZE],
+    stats: &ReceiverStats,
+    #[cfg(debug_assertions)] debug_tx: &debug_ring::DebugRingProducer,
+) {
+    let reply = Packet::echo_reply(pkt.seq, pkt.ts_us);
+    encode_into(&reply, key, reply_buf);
+    let _ = socket.send_to(reply_buf, src);
+    stats.echo_replies.fetch_add(1, Ordering::Relaxed);
+
+    #[cfg(debug_assertions)]
+    {
+        if !debug_tx.try_push(debug_ring::DebugPacketEvent { packet: *pkt, src }) {
+            stats.debug_ring_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn process_input_packet<I: InputInjector>(
+    pkt: &Packet,
+    src: SocketAddr,
+    session: &mut SessionState,
+    injector: &mut I,
+    stats: &ReceiverStats,
+    session_active: &mut bool,
+    last_input_at: &mut Instant,
+    #[cfg(debug_assertions)] debug_tx: &debug_ring::DebugRingProducer,
+) {
+    let delta = match session.apply_input(pkt) {
+        Some(d) => d,
+        None => {
+            stats.stale_packets.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    *session_active = true;
+    *last_input_at = Instant::now();
+    stats.input_packets.fetch_add(1, Ordering::Relaxed);
+    stats.last_buttons.store(pkt.buttons, Ordering::Relaxed);
+    stats.last_seq.store(pkt.seq, Ordering::Relaxed);
+
+    let emitted = injector.inject_delta(&delta);
+    if emitted > 0 {
+        stats
+            .injected_events
+            .fetch_add(emitted as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        if !debug_tx.try_push(debug_ring::DebugPacketEvent { packet: *pkt, src }) {
+            stats.debug_ring_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = src;
+}
+
+#[inline]
+fn maybe_trigger_failsafe<I: InputInjector>(
+    session: &mut SessionState,
+    injector: &mut I,
+    stats: &ReceiverStats,
+    session_active: &mut bool,
+    last_input_at: Instant,
+) {
+    if *session_active && last_input_at.elapsed() >= FAILSAFE_TIMEOUT {
+        let held = session.on_failsafe_timeout();
+        if held != 0 {
+            let emitted = injector.release_buttons(held);
+            if emitted > 0 {
+                stats
+                    .injected_events
+                    .fetch_add(emitted as u64, Ordering::Relaxed);
+            }
+        }
+        *session_active = false;
+        stats.last_buttons.store(0, Ordering::Relaxed);
+        stats.failsafe_resets.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Hot-path UDP receive + injection loop.
 ///
 /// Enforced invariants:
 /// - ZERO heap allocations
 /// - ZERO locks
 /// - ZERO logging or string formatting
-fn receiver_loop(
+fn receiver_loop<I: InputInjector>(
     socket: UdpSocket,
     key: SessionKey,
+    mut injector: I,
     stop: &AtomicBool,
     stats: &ReceiverStats,
+    #[cfg(debug_assertions)] fault: FaultInjectionConfig,
     #[cfg(debug_assertions)] debug_tx: debug_ring::DebugRingProducer,
 ) {
     let mut recv_buf = [0u8; 64];
@@ -343,6 +558,11 @@ fn receiver_loop(
     let mut session = SessionState::new();
     let mut session_active = false;
     let mut last_input_at = Instant::now();
+
+    #[cfg(debug_assertions)]
+    let mut prng = XorShift64::new(fault.seed);
+    #[cfg(debug_assertions)]
+    let mut held_reorder: Option<(Packet, SocketAddr)> = None;
 
     while !stop.load(Ordering::Acquire) {
         match socket.recv_from(&mut recv_buf) {
@@ -361,73 +581,224 @@ fn receiver_loop(
                 };
 
                 match pkt.packet_type {
+                    PacketType::EchoRequest => {
+                        // Enforce 500 ms input failsafe even while continuous echo probes keep
+                        // `recv_from` waking up without hitting the socket read timeout.
+                        maybe_trigger_failsafe(
+                            &mut session,
+                            &mut injector,
+                            stats,
+                            &mut session_active,
+                            last_input_at,
+                        );
+                        handle_echo_request(
+                            &socket,
+                            &key,
+                            &pkt,
+                            src,
+                            &mut reply_buf,
+                            stats,
+                            #[cfg(debug_assertions)]
+                            &debug_tx,
+                        );
+                    }
                     PacketType::Input => {
-                        if session.apply_input(&pkt).is_none() {
-                            stats.stale_packets.fetch_add(1, Ordering::Relaxed);
+                        maybe_trigger_failsafe(
+                            &mut session,
+                            &mut injector,
+                            stats,
+                            &mut session_active,
+                            last_input_at,
+                        );
+
+                        #[cfg(debug_assertions)]
+                        if fault.is_enabled() {
+                            if prng.roll_pct(fault.drop_pct) {
+                                stats.fault_dropped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            if held_reorder.is_none() && prng.roll_pct(fault.reorder_pct) {
+                                held_reorder = Some((pkt, src));
+                                stats.fault_reordered.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            process_input_packet(
+                                &pkt,
+                                src,
+                                &mut session,
+                                &mut injector,
+                                stats,
+                                &mut session_active,
+                                &mut last_input_at,
+                                &debug_tx,
+                            );
+                            if prng.roll_pct(fault.dup_pct) {
+                                stats.fault_duplicated.fetch_add(1, Ordering::Relaxed);
+                                process_input_packet(
+                                    &pkt,
+                                    src,
+                                    &mut session,
+                                    &mut injector,
+                                    stats,
+                                    &mut session_active,
+                                    &mut last_input_at,
+                                    &debug_tx,
+                                );
+                            }
+                            if let Some((old_pkt, old_src)) = held_reorder.take() {
+                                process_input_packet(
+                                    &old_pkt,
+                                    old_src,
+                                    &mut session,
+                                    &mut injector,
+                                    stats,
+                                    &mut session_active,
+                                    &mut last_input_at,
+                                    &debug_tx,
+                                );
+                            }
                             continue;
                         }
-                        session_active = true;
-                        last_input_at = Instant::now();
-                        stats.input_packets.fetch_add(1, Ordering::Relaxed);
-                        stats.last_buttons.store(pkt.buttons, Ordering::Relaxed);
-                        stats.last_seq.store(pkt.seq, Ordering::Relaxed);
 
-                        #[cfg(debug_assertions)]
-                        {
-                            if !debug_tx.try_push(debug_ring::DebugPacketEvent {
-                                packet: pkt,
-                                src,
-                            }) {
-                                stats.debug_ring_dropped.fetch_add(1, Ordering::Relaxed);
+                        // Drain any additional queued datagrams so we act on the newest fresh
+                        // input without accumulating socket queue latency (SPEC section 9).
+                        // Stash any echo requests drained behind this input on the stack and
+                        // reply right after processing `newest_input` to preserve causal order.
+                        let mut newest_input: Option<(Packet, SocketAddr)> =
+                            if session.is_fresh(pkt.seq) {
+                                Some((pkt, src))
+                            } else {
+                                stats.stale_packets.fetch_add(1, Ordering::Relaxed);
+                                None
+                            };
+                        let mut queued_echoes: [(Packet, SocketAddr); 8] =
+                            [(Packet::default(), src); 8];
+                        let mut queued_echo_count = 0usize;
+
+                        if socket.set_nonblocking(true).is_ok() {
+                            let mut drained = 0u32;
+                            while drained < 32 {
+                                match socket.recv_from(&mut recv_buf) {
+                                    Ok((dlen, dsrc)) => {
+                                        drained += 1;
+                                        match parse(&recv_buf[..dlen], &key) {
+                                            Ok(dpkt) => match dpkt.packet_type {
+                                                PacketType::EchoRequest => {
+                                                    if queued_echo_count < queued_echoes.len() {
+                                                        queued_echoes[queued_echo_count] =
+                                                            (dpkt, dsrc);
+                                                        queued_echo_count += 1;
+                                                    } else {
+                                                        handle_echo_request(
+                                                            &socket,
+                                                            &key,
+                                                            &dpkt,
+                                                            dsrc,
+                                                            &mut reply_buf,
+                                                            stats,
+                                                            #[cfg(debug_assertions)]
+                                                            &debug_tx,
+                                                        );
+                                                    }
+                                                }
+                                                PacketType::Input => {
+                                                    if !session.is_fresh(dpkt.seq) {
+                                                        stats
+                                                            .stale_packets
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                    } else {
+                                                        match newest_input {
+                                                            Some((cur, _))
+                                                                if !protocol::is_seq_fresh(
+                                                                    dpkt.seq, cur.seq,
+                                                                ) =>
+                                                            {
+                                                                stats.stale_packets.fetch_add(
+                                                                    1,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                            }
+                                                            _ => {
+                                                                newest_input = Some((dpkt, dsrc));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                PacketType::EchoReply => {}
+                                            },
+                                            Err(_) => {
+                                                stats
+                                                    .invalid_packets
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
                             }
+                            let _ = socket.set_nonblocking(false);
+                        }
+
+                        if let Some((final_pkt, final_src)) = newest_input {
+                            process_input_packet(
+                                &final_pkt,
+                                final_src,
+                                &mut session,
+                                &mut injector,
+                                stats,
+                                &mut session_active,
+                                &mut last_input_at,
+                                #[cfg(debug_assertions)]
+                                &debug_tx,
+                            );
+                        }
+
+                        for &(epkt, esrc) in &queued_echoes[..queued_echo_count] {
+                            handle_echo_request(
+                                &socket,
+                                &key,
+                                &epkt,
+                                esrc,
+                                &mut reply_buf,
+                                stats,
+                                #[cfg(debug_assertions)]
+                                &debug_tx,
+                            );
                         }
                     }
-                    PacketType::EchoRequest => {
-                        // Reply immediately on the receiver thread with ts_us and seq unchanged.
-                        let reply = Packet::echo_reply(pkt.seq, pkt.ts_us);
-                        encode_into(&reply, &key, &mut reply_buf);
-                        let _ = socket.send_to(&reply_buf, src);
-                        stats.echo_replies.fetch_add(1, Ordering::Relaxed);
-
-                        #[cfg(debug_assertions)]
-                        {
-                            if !debug_tx.try_push(debug_ring::DebugPacketEvent {
-                                packet: pkt,
-                                src,
-                            }) {
-                                stats.debug_ring_dropped.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    PacketType::EchoReply => {
-                        // PC companion does not expect echo replies; ignore silently.
-                    }
+                    PacketType::EchoReply => {}
                 }
             }
             Err(err)
                 if err.kind() == io::ErrorKind::WouldBlock
                     || err.kind() == io::ErrorKind::TimedOut =>
             {
-                if session_active && last_input_at.elapsed() >= FAILSAFE_TIMEOUT {
-                    session.reset();
-                    session_active = false;
-                    stats.last_buttons.store(0, Ordering::Relaxed);
-                    stats.failsafe_resets.fetch_add(1, Ordering::Relaxed);
-                }
+                maybe_trigger_failsafe(
+                    &mut session,
+                    &mut injector,
+                    stats,
+                    &mut session_active,
+                    last_input_at,
+                );
             }
             Err(_) => {
                 // On Windows, ICMP port-unreachable can produce WSAECONNRESET (10054) on UDP sockets.
-                // Never exit the receiver loop on transient socket errors.
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
             }
         }
     }
+
+    // Clean shutdown failsafe: never leave a key or mouse button held when exiting.
+    let held_on_exit = session.on_failsafe_timeout();
+    if held_on_exit != 0 {
+        let _ = injector.release_buttons(held_on_exit);
+        stats.last_buttons.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Install a Windows Ctrl+C console handler that sets `stop` to `true`.
-/// Uses only the `windows` crate (no extra dependencies).
 #[cfg(windows)]
 pub fn install_ctrl_c_handler(stop: Arc<AtomicBool>) -> bool {
     use std::sync::OnceLock;
@@ -457,15 +828,100 @@ pub fn install_ctrl_c_handler(_stop: Arc<AtomicBool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{buttons, encode};
+    use protocol::{buttons, encode, InputDelta};
+    use std::sync::atomic::AtomicI64;
+
+    /// Lock-free mock injector for deterministic M1 acceptance verification
+    /// (never moves the real desktop cursor or types real keys during `cargo test`).
+    #[derive(Default)]
+    struct MockInjectorState {
+        held_buttons: AtomicU64,
+        total_dx: AtomicI64,
+        total_dy: AtomicI64,
+        total_wheel: AtomicI64,
+        inject_calls: AtomicU64,
+        release_calls: AtomicU64,
+        press_events: AtomicU64,
+        release_events: AtomicU64,
+    }
+
+    struct MockInjector {
+        state: Arc<MockInjectorState>,
+    }
+
+    impl InputInjector for MockInjector {
+        fn inject_delta(&mut self, delta: &InputDelta) -> u32 {
+            self.state.inject_calls.fetch_add(1, Ordering::Relaxed);
+            self.state
+                .total_dx
+                .fetch_add(delta.mouse_dx as i64, Ordering::Relaxed);
+            self.state
+                .total_dy
+                .fetch_add(delta.mouse_dy as i64, Ordering::Relaxed);
+            self.state
+                .total_wheel
+                .fetch_add(delta.wheel_delta as i64, Ordering::Relaxed);
+
+            let prev = self.state.held_buttons.load(Ordering::Relaxed);
+            let next = (prev | delta.buttons_pressed) & !delta.buttons_released;
+            self.state.held_buttons.store(next, Ordering::Relaxed);
+
+            let pressed_n = delta.buttons_pressed.count_ones();
+            let released_n = delta.buttons_released.count_ones();
+            self.state
+                .press_events
+                .fetch_add(pressed_n as u64, Ordering::Relaxed);
+            self.state
+                .release_events
+                .fetch_add(released_n as u64, Ordering::Relaxed);
+
+            pressed_n
+                + released_n
+                + u32::from(delta.mouse_dx != 0 || delta.mouse_dy != 0)
+                + u32::from(delta.wheel_delta != 0)
+        }
+
+        fn release_buttons(&mut self, held_buttons: u64) -> u32 {
+            self.state.release_calls.fetch_add(1, Ordering::Relaxed);
+            let prev = self.state.held_buttons.load(Ordering::Relaxed);
+            self.state
+                .held_buttons
+                .store(prev & !held_buttons, Ordering::Relaxed);
+            let released_n = held_buttons.count_ones();
+            self.state
+                .release_events
+                .fetch_add(released_n as u64, Ordering::Relaxed);
+            released_n
+        }
+    }
+
+    fn sync_barrier(client: &UdpSocket, addr: SocketAddr, key: &SessionKey, seq: u16) {
+        let barrier = Packet::echo_request(seq, 0xCAFE_0000 | (seq as u32));
+        client.send_to(&encode(&barrier, key), addr).unwrap();
+        let mut buf = [0u8; 64];
+        loop {
+            let (n, _) = client.recv_from(&mut buf).expect("barrier echo reply");
+            let reply = parse(&buf[..n], key).expect("valid barrier reply");
+            if reply.packet_type == PacketType::EchoReply && reply.seq == seq {
+                return;
+            }
+        }
+    }
 
     #[test]
     fn receiver_verifies_input_drops_bad_mac_and_replies_to_echo() {
         let key = SessionKey::m0_test_key();
-        let mut rx = UdpReceiver::start(ReceiverConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            key,
-        })
+        let mock_state = Arc::new(MockInjectorState::default());
+        #[allow(unused_mut)]
+        let mut cfg = ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key);
+        cfg.inject = true;
+        #[allow(unused_mut)]
+        let mut rx = UdpReceiver::start_with_injector(
+            cfg,
+            MockInjector {
+                state: Arc::clone(&mock_state),
+            },
+        )
         .expect("receiver binds localhost");
         let addr = rx.local_addr();
 
@@ -474,25 +930,23 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
 
-        // 1. Send bad-MAC packet: should be silently dropped (no echo reply)
+        // 1. Bad MAC dropped silently
         let mut bad = encode(&Packet::echo_request(1, 1111), &key);
         bad[48] ^= 0xFF;
         client.send_to(&bad, addr).unwrap();
 
-        // 2. Send valid EchoRequest: should receive EchoReply with exact ts_us & seq
+        // 2. Echo request -> exact echo reply
         let echo_req = Packet::echo_request(77, 0x1234_5678);
         client.send_to(&encode(&echo_req, &key), addr).unwrap();
 
         let mut reply_buf = [0u8; 64];
-        let (n, _) = client
-            .recv_from(&mut reply_buf)
-            .expect("echo reply should arrive");
+        let (n, _) = client.recv_from(&mut reply_buf).expect("echo reply");
         let reply = parse(&reply_buf[..n], &key).expect("echo reply MAC valid");
         assert_eq!(reply.packet_type, PacketType::EchoReply);
         assert_eq!(reply.seq, 77);
         assert_eq!(reply.ts_us, 0x1234_5678);
 
-        // 3. Send valid Input packet and a stale duplicate
+        // 3. Valid input + stale duplicate
         let input_pkt = Packet {
             packet_type: PacketType::Input,
             seq: 10,
@@ -502,18 +956,13 @@ mod tests {
         };
         let encoded_input = encode(&input_pkt, &key);
         client.send_to(&encoded_input, addr).unwrap();
+        sync_barrier(&client, addr, &key, 78);
         client.send_to(&encoded_input, addr).unwrap(); // stale duplicate
-
-        // Send a second echo as a synchronization barrier so we know the receiver processed prior packets
-        let barrier = Packet::echo_request(78, 9999);
-        client.send_to(&encode(&barrier, &key), addr).unwrap();
-        let (n2, _) = client.recv_from(&mut reply_buf).unwrap();
-        let reply2 = parse(&reply_buf[..n2], &key).unwrap();
-        assert_eq!(reply2.ts_us, 9999);
+        sync_barrier(&client, addr, &key, 79);
 
         let snap = rx.stats().snapshot();
         assert_eq!(snap.invalid_packets, 1);
-        assert_eq!(snap.echo_replies, 2);
+        assert_eq!(snap.echo_replies, 3);
         assert_eq!(snap.input_packets, 1);
         assert_eq!(snap.stale_packets, 1);
         assert_eq!(snap.last_buttons, 1u64 << buttons::GAMEPAD_A);
@@ -524,7 +973,6 @@ mod tests {
             assert!(snap.timer_period_set);
         }
 
-        // In debug builds, verify decoded packets arrived via the lock-free debug ring
         #[cfg(debug_assertions)]
         {
             let consumer = rx.take_debug_consumer().unwrap();
@@ -532,11 +980,292 @@ mod tests {
             while let Some(ev) = consumer.try_pop() {
                 seen.push(ev.packet);
             }
-            assert_eq!(seen.len(), 3); // echo 77, input 10, echo 78
+            assert_eq!(seen.len(), 4); // echo 77, input 10, echo 78, echo 79
             assert_eq!(seen[0].packet_type, PacketType::EchoRequest);
             assert_eq!(seen[1], input_pkt);
-            assert_eq!(seen[2].seq, 78);
         }
+
+        rx.stop_and_join();
+        // Clean shutdown must release any held button
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
+    }
+
+    /// M1 Acceptance Test: Dropping 30% of packets causes NO stuck keys and NO lost mouse movement.
+    #[test]
+    fn m1_thirty_percent_packet_drop_no_stuck_keys_no_lost_mouse_movement() {
+        let key = SessionKey::m0_test_key();
+        let mock_state = Arc::new(MockInjectorState::default());
+
+        #[allow(unused_mut)]
+        let mut cfg = ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key);
+        #[cfg(debug_assertions)]
+        {
+            cfg.fault = FaultInjectionConfig {
+                drop_pct: 30,
+                dup_pct: 10,
+                reorder_pct: 10,
+                seed: 0xDEAD_BEEF_1234_5678,
+            };
+        }
+
+        let rx = UdpReceiver::start_with_injector(
+            cfg,
+            MockInjector {
+                state: Arc::clone(&mock_state),
+            },
+        )
+        .unwrap();
+        let addr = rx.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let w_bit = 1u64 << buttons::name_to_bit("KeyW").unwrap();
+        let space_bit = 1u64 << buttons::name_to_bit("Space").unwrap();
+        let lmb_bit = 1u64 << buttons::MOUSE_LEFT;
+
+        // First baseline packet (starts near i32::MAX / i16::MAX to also prove wraparound!)
+        let mut seq: u16 = 0xFF90;
+        let start_mx: i32 = i32::MAX - 250;
+        let start_my: i32 = i32::MIN + 250;
+        let start_wh: i16 = i16::MAX - 20;
+        let mut mx = start_mx;
+        let mut my = start_my;
+        let mut wh = start_wh;
+
+        // Send initial sync packet until accepted (with 30% drop, sending 10 heartbeats guarantees sync)
+        for _ in 0..10 {
+            seq = seq.wrapping_add(1);
+            let p = Packet {
+                seq,
+                mouse_x: mx,
+                mouse_y: my,
+                wheel: wh,
+                ..Packet::default()
+            };
+            client.send_to(&encode(&p, &key), addr).unwrap();
+        }
+        sync_barrier(&client, addr, &key, 1);
+        assert!(rx.stats().snapshot().input_packets >= 1);
+
+        // Stream 400 packets with key presses/releases + mouse movement + wheel ticks
+        let mut expected_total_dx: i64 = 0;
+        let mut expected_total_dy: i64 = 0;
+        let mut expected_total_wh: i64 = 0;
+
+        let mut drop_rng: u64 = 0x1234_5678_9ABC_DEF0;
+        for step in 0..400u32 {
+            seq = seq.wrapping_add(1);
+            let dx = ((step % 7) as i32) - 2; // -2..=+4
+            let dy = 3 - ((step % 5) as i32); // -1..=+3
+            let dw: i16 = if step % 20 == 0 { 1 } else { 0 };
+
+            mx = mx.wrapping_add(dx);
+            my = my.wrapping_add(dy);
+            wh = wh.wrapping_add(dw);
+            expected_total_dx += dx as i64;
+            expected_total_dy += dy as i64;
+            expected_total_wh += dw as i64;
+
+            let btns = match (step / 25) % 4 {
+                0 => w_bit,
+                1 => w_bit | lmb_bit,
+                2 => space_bit,
+                _ => 0,
+            };
+
+            // In release tests where receiver fault injection is compiled out, also simulate
+            // 30% loss on the wire directly so this test validates 30% loss in ALL build profiles!
+            drop_rng ^= drop_rng << 13;
+            drop_rng ^= drop_rng >> 7;
+            drop_rng ^= drop_rng << 17;
+            #[cfg(not(debug_assertions))]
+            if (drop_rng % 100) < 30 {
+                continue;
+            }
+
+            let p = Packet {
+                seq,
+                buttons: btns,
+                mouse_x: mx,
+                mouse_y: my,
+                wheel: wh,
+                ..Packet::default()
+            };
+            client.send_to(&encode(&p, &key), addr).unwrap();
+        }
+
+        // Send final heartbeats (idle, all buttons released, final cumulative counters)
+        // mimicking the sender's 10 ms / 250 ms heartbeat so final state heals any dropped tail packet.
+        for _ in 0..15 {
+            seq = seq.wrapping_add(1);
+            let p = Packet {
+                seq,
+                buttons: 0,
+                mouse_x: mx,
+                mouse_y: my,
+                wheel: wh,
+                ..Packet::default()
+            };
+            client.send_to(&encode(&p, &key), addr).unwrap();
+        }
+        sync_barrier(&client, addr, &key, 2);
+
+        let snap = rx.stats().snapshot();
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                snap.fault_dropped > 50,
+                "expected ~30% dropped packets, got {}",
+                snap.fault_dropped
+            );
+            assert!(snap.fault_duplicated > 0);
+            assert!(snap.fault_reordered > 0);
+        }
+
+        // ZERO stuck keys/mouse buttons
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
+        assert_eq!(snap.last_buttons, 0);
+
+        // ZERO lost mouse or wheel movement despite 30% packet loss + wraparound!
+        assert_eq!(
+            mock_state.total_dx.load(Ordering::Relaxed),
+            expected_total_dx
+        );
+        assert_eq!(
+            mock_state.total_dy.load(Ordering::Relaxed),
+            expected_total_dy
+        );
+        assert_eq!(
+            mock_state.total_wheel.load(Ordering::Relaxed),
+            expected_total_wh
+        );
+
+        rx.stop_and_join();
+    }
+
+    /// M1 Acceptance Test: Replaying captured packets is rejected (both immediately and after failsafe).
+    #[test]
+    fn m1_replaying_captured_packets_is_rejected() {
+        let key = SessionKey::m0_test_key();
+        let mock_state = Arc::new(MockInjectorState::default());
+
+        let rx = UdpReceiver::start_with_injector(
+            ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key),
+            MockInjector {
+                state: Arc::clone(&mock_state),
+            },
+        )
+        .unwrap();
+        let addr = rx.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let w_bit = 1u64 << buttons::name_to_bit("KeyW").unwrap();
+
+        let captured_1 = encode(
+            &Packet {
+                seq: 100,
+                buttons: w_bit,
+                mouse_x: 10,
+                ..Packet::default()
+            },
+            &key,
+        );
+        let captured_2 = encode(
+            &Packet {
+                seq: 101,
+                buttons: 0,
+                mouse_x: 35,
+                ..Packet::default()
+            },
+            &key,
+        );
+
+        // Send legitimate stream
+        client.send_to(&captured_1, addr).unwrap();
+        sync_barrier(&client, addr, &key, 1);
+        client.send_to(&captured_2, addr).unwrap();
+        sync_barrier(&client, addr, &key, 2);
+
+        let calls_before_replay = mock_state.inject_calls.load(Ordering::Relaxed);
+        let dx_before_replay = mock_state.total_dx.load(Ordering::Relaxed);
+        assert_eq!(dx_before_replay, 25);
+
+        // Replay both captured packets immediately -> MUST be rejected
+        client.send_to(&captured_1, addr).unwrap();
+        client.send_to(&captured_2, addr).unwrap();
+        sync_barrier(&client, addr, &key, 3);
+
+        assert_eq!(
+            mock_state.inject_calls.load(Ordering::Relaxed),
+            calls_before_replay
+        );
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.stats().snapshot().stale_packets, 2);
+
+        // Wait past 500 ms failsafe timeout and replay captured_1 again -> MUST STILL be rejected!
+        thread::sleep(Duration::from_millis(600));
+        client.send_to(&captured_1, addr).unwrap();
+        sync_barrier(&client, addr, &key, 4);
+
+        assert_eq!(
+            mock_state.inject_calls.load(Ordering::Relaxed),
+            calls_before_replay
+        );
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.stats().snapshot().stale_packets, 3);
+
+        rx.stop_and_join();
+    }
+
+    /// M1 Acceptance Test: 500 ms failsafe releases all held keys & mouse buttons.
+    #[test]
+    fn m1_failsafe_releases_held_keys_and_mouse_buttons_after_500ms() {
+        let key = SessionKey::m0_test_key();
+        let mock_state = Arc::new(MockInjectorState::default());
+
+        let rx = UdpReceiver::start_with_injector(
+            ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key),
+            MockInjector {
+                state: Arc::clone(&mock_state),
+            },
+        )
+        .unwrap();
+        let addr = rx.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let held_mask = (1u64 << buttons::name_to_bit("KeyW").unwrap())
+            | (1u64 << buttons::name_to_bit("Space").unwrap())
+            | (1u64 << buttons::MOUSE_LEFT)
+            | (1u64 << buttons::MOUSE_RIGHT);
+
+        let pkt = encode(
+            &Packet {
+                seq: 1,
+                buttons: held_mask,
+                ..Packet::default()
+            },
+            &key,
+        );
+        client.send_to(&pkt, addr).unwrap();
+        sync_barrier(&client, addr, &key, 1);
+
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), held_mask);
+
+        // Stop sending and wait for 500 ms failsafe timeout to fire
+        thread::sleep(Duration::from_millis(700));
+        sync_barrier(&client, addr, &key, 2);
+
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
+        assert!(mock_state.release_calls.load(Ordering::Relaxed) >= 1);
+        assert!(rx.stats().snapshot().failsafe_resets >= 1);
 
         rx.stop_and_join();
     }
