@@ -301,12 +301,15 @@ pub const fn wrapping_delta_i16(current: i16, last: i16) -> i16 {
 /// Motion deltas extracted from a fresh input packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputDelta {
+    /// Elapsed sender microseconds since the previous accepted input packet (0 on first packet).
+    pub dt_us: u32,
     pub mouse_dx: i32,
     pub mouse_dy: i32,
     pub wheel_delta: i16,
     pub gyro_dx: i16,
     pub gyro_dy: i16,
     pub gyro_dz: i16,
+    pub gyro_enabled: bool,
     pub buttons_pressed: u64,
     pub buttons_released: u64,
 }
@@ -322,6 +325,7 @@ pub struct SessionState {
     seq_initialized: bool,
     motion_synced: bool,
     last_seq: u16,
+    last_ts_us: u32,
     last_buttons: u64,
     last_mouse_x: i32,
     last_mouse_y: i32,
@@ -338,6 +342,7 @@ impl SessionState {
             seq_initialized: false,
             motion_synced: false,
             last_seq: 0,
+            last_ts_us: 0,
             last_buttons: 0,
             last_mouse_x: 0,
             last_mouse_y: 0,
@@ -376,26 +381,32 @@ impl SessionState {
             return None;
         }
 
+        let gyro_enabled = (pkt.buttons & (1u64 << buttons::GYRO_ENABLE)) != 0;
+
         let delta = if !self.motion_synced {
             InputDelta {
+                dt_us: 0,
                 mouse_dx: 0,
                 mouse_dy: 0,
                 wheel_delta: 0,
                 gyro_dx: 0,
                 gyro_dy: 0,
                 gyro_dz: 0,
+                gyro_enabled,
                 buttons_pressed: pkt.buttons,
                 buttons_released: 0,
             }
         } else {
             let changed = pkt.buttons ^ self.last_buttons;
             InputDelta {
+                dt_us: pkt.ts_us.wrapping_sub(self.last_ts_us),
                 mouse_dx: wrapping_delta_i32(pkt.mouse_x, self.last_mouse_x),
                 mouse_dy: wrapping_delta_i32(pkt.mouse_y, self.last_mouse_y),
                 wheel_delta: wrapping_delta_i16(pkt.wheel, self.last_wheel),
                 gyro_dx: wrapping_delta_i16(pkt.gyro_x, self.last_gyro_x),
                 gyro_dy: wrapping_delta_i16(pkt.gyro_y, self.last_gyro_y),
                 gyro_dz: wrapping_delta_i16(pkt.gyro_z, self.last_gyro_z),
+                gyro_enabled,
                 buttons_pressed: changed & pkt.buttons,
                 buttons_released: changed & self.last_buttons,
             }
@@ -404,6 +415,7 @@ impl SessionState {
         self.seq_initialized = true;
         self.motion_synced = true;
         self.last_seq = pkt.seq;
+        self.last_ts_us = pkt.ts_us;
         self.last_buttons = pkt.buttons;
         self.last_mouse_x = pkt.mouse_x;
         self.last_mouse_y = pkt.mouse_y;
@@ -444,7 +456,9 @@ pub mod buttons {
     pub const GAMEPAD_DPAD_DOWN: u8 = 12;
     pub const GAMEPAD_DPAD_LEFT: u8 = 13;
     pub const GAMEPAD_DPAD_RIGHT: u8 = 14;
-    pub const RESERVED_15: u8 = 15;
+    pub const GYRO_ENABLE: u8 = 15;
+    /// Legacy alias for bit 15.
+    pub const RESERVED_15: u8 = GYRO_ENABLE;
 
     // Bits 16..=20: Mouse
     pub const MOUSE_LEFT: u8 = 16;

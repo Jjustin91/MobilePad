@@ -23,9 +23,9 @@ All multi-byte integers are encoded in **little-endian** byte order. Every UDP d
 | 25 | 4 | `mouse_x` | `i32` | Cumulative relative mouse X counter, wrapping |
 | 29 | 4 | `mouse_y` | `i32` | Cumulative relative mouse Y counter, wrapping |
 | 33 | 2 | `wheel` | `i16` | Cumulative scroll wheel counter, wrapping |
-| 35 | 2 | `gyro_x` | `i16` | Cumulative gyro X counter, units of `0.01°`, wrapping |
-| 37 | 2 | `gyro_y` | `i16` | Cumulative gyro Y counter, units of `0.01°`, wrapping |
-| 39 | 2 | `gyro_z` | `i16` | Cumulative gyro Z counter, units of `0.01°`, wrapping |
+| 35 | 2 | `gyro_x` | `i16` | Cumulative display-aligned yaw (`+` = aim right), units of `0.01°`, wrapping |
+| 37 | 2 | `gyro_y` | `i16` | Cumulative display-aligned pitch (`+` = aim down), units of `0.01°`, wrapping |
+| 39 | 2 | `gyro_z` | `i16` | Cumulative display-aligned roll (`+` = clockwise), units of `0.01°`, wrapping |
 | 41 | 8 | `tag` | `[u8; 8]` | SipHash-2-4 (128-bit key) over raw bytes `0..41`, stored little-endian |
 
 ---
@@ -72,7 +72,7 @@ Bit `i` corresponds to mask `1u64 << i`.
 | 12 | `0x0000_0000_0000_1000` | `GAMEPAD_DPAD_DOWN` | |
 | 13 | `0x0000_0000_0000_2000` | `GAMEPAD_DPAD_LEFT` | |
 | 14 | `0x0000_0000_0000_4000` | `GAMEPAD_DPAD_RIGHT` | |
-| 15 | `0x0000_0000_0000_8000` | `RESERVED_15` | Reserved for v1 |
+| 15 | `0x0000_0000_0000_8000` | `GYRO_ENABLE` | Gyro-to-mouse active toggle/hold bit (M4+) |
 
 ### Bits 16–20: Mouse
 

@@ -29,7 +29,7 @@ struct CliOptions {
     pc_name: String,
     data_dir: PathBuf,
     inject: bool,
-    sensitivity: f32,
+    settings: InjectionSettings,
     enable_mdns: bool,
     dev_test_key: bool,
     show_qr_on_start: bool,
@@ -56,7 +56,7 @@ fn parse_args() -> Result<CliOptions, String> {
     let mut pc_name = detect_pc_name();
     let mut data_dir = default_data_dir();
     let mut inject = true;
-    let mut sensitivity: f32 = 1.0;
+    let mut settings = InjectionSettings::default();
     let mut enable_mdns = true;
     let mut dev_test_key = false;
     let mut show_qr_on_start = false;
@@ -102,12 +102,64 @@ fn parse_args() -> Result<CliOptions, String> {
             }
             "--sensitivity" | "-s" => {
                 let val = args.next().ok_or("Missing value for --sensitivity")?;
-                sensitivity = val
+                let v = val
                     .parse::<f32>()
                     .map_err(|_| format!("Invalid sensitivity: {val}"))?;
-                if !sensitivity.is_finite() || sensitivity <= 0.0 {
-                    return Err(format!("--sensitivity must be > 0, got {sensitivity}"));
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--sensitivity must be > 0, got {v}"));
                 }
+                settings.mouse_sensitivity = v;
+            }
+            "--gyro-sens" => {
+                let val = args.next().ok_or("Missing value for --gyro-sens")?;
+                let v = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --gyro-sens: {val}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--gyro-sens must be > 0, got {v}"));
+                }
+                settings.gyro_sensitivity_x = v;
+                settings.gyro_sensitivity_y = v;
+            }
+            "--gyro-sens-x" => {
+                let val = args.next().ok_or("Missing value for --gyro-sens-x")?;
+                let v = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --gyro-sens-x: {val}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--gyro-sens-x must be > 0, got {v}"));
+                }
+                settings.gyro_sensitivity_x = v;
+            }
+            "--gyro-sens-y" => {
+                let val = args.next().ok_or("Missing value for --gyro-sens-y")?;
+                let v = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --gyro-sens-y: {val}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--gyro-sens-y must be > 0, got {v}"));
+                }
+                settings.gyro_sensitivity_y = v;
+            }
+            "--gyro-deadzone" => {
+                let val = args.next().ok_or("Missing value for --gyro-deadzone")?;
+                let v = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --gyro-deadzone: {val}"))?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!("--gyro-deadzone must be >= 0, got {v}"));
+                }
+                settings.gyro_deadzone_dps = v;
+            }
+            "--gyro-smoothing" => {
+                let val = args.next().ok_or("Missing value for --gyro-smoothing")?;
+                let v = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --gyro-smoothing: {val}"))?;
+                if !v.is_finite() || !(0.0..=0.95).contains(&v) {
+                    return Err(format!("--gyro-smoothing must be in 0.0..=0.95, got {v}"));
+                }
+                settings.gyro_smoothing = v;
             }
             "--no-inject" => inject = false,
             "--no-mdns" => enable_mdns = false,
@@ -130,7 +182,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 fault.reorder_pct = parse_pct("--reorder-pct", &val)?;
             }
             "--help" | "-h" => {
-                println!("MobilePad PC Companion (M3)");
+                println!("MobilePad PC Companion (M4)");
                 println!("Usage: mobilepad-pc [OPTIONS]");
                 println!("  -p, --port <PORT>          UDP input port (default: {DEFAULT_UDP_PORT})");
                 println!("      --tcp-port <PORT>      TCP pairing port (default: {DEFAULT_TCP_PORT})");
@@ -138,7 +190,12 @@ fn parse_args() -> Result<CliOptions, String> {
                 println!("      --advertise-ip <IP>    IP embedded in QR code (auto-detected if omitted)");
                 println!("      --name <NAME>          PC display name in QR/mDNS");
                 println!("      --data-dir <DIR>       Directory for paired_devices.tsv");
-                println!("  -s, --sensitivity <FLOAT>  Mouse sensitivity multiplier (default: 1.0)");
+                println!("  -s, --sensitivity <FLOAT>  Touchpad mouse sensitivity (default: 1.0)");
+                println!("      --gyro-sens <FLOAT>    Gyro X & Y sensitivity in counts/deg (default: 12.0)");
+                println!("      --gyro-sens-x <FLOAT>  Gyro X sensitivity in counts/deg");
+                println!("      --gyro-sens-y <FLOAT>  Gyro Y sensitivity in counts/deg");
+                println!("      --gyro-deadzone <DPS>  Gyro stillness deadzone in deg/s (default: 1.2)");
+                println!("      --gyro-smoothing <0..0.95> Gyro low-pass smoothing (default: 0.0 = off)");
                 println!("      --pair                 Always display a fresh pairing QR on startup");
                 println!("      --no-mdns              Disable mDNS advertisement");
                 println!("      --no-inject            Receive & verify without calling SendInput");
@@ -170,7 +227,7 @@ fn parse_args() -> Result<CliOptions, String> {
         pc_name,
         data_dir,
         inject,
-        sensitivity,
+        settings,
         enable_mdns,
         dev_test_key,
         show_qr_on_start,
@@ -230,9 +287,7 @@ fn main() {
     let udp_bind = SocketAddr::new(opts.bind_ip, opts.udp_port);
     let mut rx_cfg = ReceiverConfig::with_key_ring(udp_bind, Arc::clone(&key_ring));
     rx_cfg.inject = opts.inject;
-    rx_cfg.settings = InjectionSettings {
-        mouse_sensitivity: opts.sensitivity,
-    };
+    rx_cfg.settings = opts.settings;
     #[cfg(debug_assertions)]
     {
         rx_cfg.fault = opts.fault;
@@ -299,7 +354,7 @@ fn main() {
     thread::sleep(Duration::from_millis(20));
     let init_stats = rx.stats().snapshot();
 
-    println!("MobilePad PC Companion (M3)");
+    println!("MobilePad PC Companion (M4)");
     println!("  PC Name          : {}", opts.pc_name);
     println!("  UDP Input        : {}", rx.local_addr());
     println!("  TCP Pairing      : {}", ctrl.local_tcp_addr());
@@ -315,7 +370,14 @@ fn main() {
     println!(
         "  Input injection  : {}",
         if opts.inject {
-            format!("SendInput ENABLED (sensitivity={:.2})", opts.sensitivity)
+            format!(
+                "SendInput ENABLED (mouse={:.2}, gyro=({:.1},{:.1}) dz={:.1}°/s smooth={:.2})",
+                opts.settings.mouse_sensitivity,
+                opts.settings.gyro_sensitivity_x,
+                opts.settings.gyro_sensitivity_y,
+                opts.settings.gyro_deadzone_dps,
+                opts.settings.gyro_smoothing
+            )
         } else {
             "DISABLED (--no-inject)".to_string()
         }

@@ -1,11 +1,11 @@
-//! Zero-allocation Windows `SendInput` batched keyboard & mouse injector.
+//! Zero-allocation Windows `SendInput` batched keyboard, mouse & gyro injector.
 //!
 //! Enforces SPEC sections 4 & 9:
-//! - Sensitivity lives on the PC with a sub-pixel fractional accumulator so no mouse
-//!   motion is lost.
+//! - Sensitivity, deadzone/bias handling, and optional smoothing live on the PC.
 //! - Keyboard uses `KEYEVENTF_SCANCODE` (+ `KEYEVENTF_EXTENDEDKEY` for `0xE0xx` codes).
-//! - Emits at most ONE batched `SendInput` call per packet using a fixed stack buffer
-//!   (`[INPUT; 64]`) with zero heap allocations, locks, or logging.
+//! - Combines touchpad mouse motion + gyro→mouse motion + buttons into at most ONE
+//!   batched `SendInput` call per packet using a fixed stack buffer (`[INPUT; 64]`)
+//!   with zero heap allocations, locks, or logging.
 
 use protocol::{buttons, InputDelta};
 
@@ -16,16 +16,28 @@ pub const WHEEL_DELTA: i32 = 120;
 /// 43 keyboard keys + 1 combined L/R/M+move + 2 X-buttons + 1 wheel = 47 <= 64.
 pub const MAX_BATCH_INPUTS: usize = 64;
 
-/// PC-side pointer tuning settings (M1: mouse sensitivity).
+/// PC-side pointer & gyro tuning settings (SPEC sections 4 & 9).
 #[derive(Debug, Clone, Copy)]
 pub struct InjectionSettings {
     pub mouse_sensitivity: f32,
+    /// Gyro X sensitivity in mouse counts per degree (display yaw -> horizontal mouse).
+    pub gyro_sensitivity_x: f32,
+    /// Gyro Y sensitivity in mouse counts per degree (display pitch -> vertical mouse).
+    pub gyro_sensitivity_y: f32,
+    /// Radial deadzone in deg/s below which residual gyro noise/drift produces zero output.
+    pub gyro_deadzone_dps: f32,
+    /// Optional low-pass smoothing factor in `0.0..=0.95` (`0.0` = off by default).
+    pub gyro_smoothing: f32,
 }
 
 impl Default for InjectionSettings {
     fn default() -> Self {
         Self {
             mouse_sensitivity: 1.0,
+            gyro_sensitivity_x: 12.0,
+            gyro_sensitivity_y: 12.0,
+            gyro_deadzone_dps: 1.2,
+            gyro_smoothing: 0.0,
         }
     }
 }
@@ -95,6 +107,167 @@ impl MouseAccumulator {
     }
 }
 
+/// Zero-allocation PC-side gyro→mouse converter with:
+/// - 25 ms internal activity & online stillness bias estimator (eliminates 400 Hz 1-cdeg
+///   quantization spikes and MEMS bias drift when stationary)
+/// - Radial deadzone with soft-knee rescale applied to raw zero-lag deltas
+/// - Per-axis sensitivity & sub-pixel fractional remainder accumulator
+/// - Optional low-pass smoothing (off by default)
+#[derive(Debug, Clone, Copy)]
+pub struct GyroProcessor {
+    sens_x: f32,
+    sens_y: f32,
+    deadzone_dps: f32,
+    smoothing: f32,
+    est_rate_x_dps: f32,
+    est_rate_y_dps: f32,
+    bias_x_dps: f32,
+    bias_y_dps: f32,
+    smooth_x_dps: f32,
+    smooth_y_dps: f32,
+    rem_x: f32,
+    rem_y: f32,
+    was_enabled: bool,
+}
+
+impl GyroProcessor {
+    const ACTIVITY_TAU_S: f32 = 0.025; // 25 ms window smooths 400 Hz 1-cdeg quantization ticks
+    const STILL_BIAS_THRESH_DPS: f32 = 2.5;
+    const BIAS_TAU_S: f32 = 0.5;
+    const MAX_BIAS_DPS: f32 = 5.0;
+
+    pub fn new(settings: InjectionSettings) -> Self {
+        Self {
+            sens_x: settings.gyro_sensitivity_x.clamp(0.1, 200.0),
+            sens_y: settings.gyro_sensitivity_y.clamp(0.1, 200.0),
+            deadzone_dps: settings.gyro_deadzone_dps.clamp(0.0, 20.0),
+            smoothing: settings.gyro_smoothing.clamp(0.0, 0.95),
+            est_rate_x_dps: 0.0,
+            est_rate_y_dps: 0.0,
+            bias_x_dps: 0.0,
+            bias_y_dps: 0.0,
+            smooth_x_dps: 0.0,
+            smooth_y_dps: 0.0,
+            rem_x: 0.0,
+            rem_y: 0.0,
+            was_enabled: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.est_rate_x_dps = 0.0;
+        self.est_rate_y_dps = 0.0;
+        self.smooth_x_dps = 0.0;
+        self.smooth_y_dps = 0.0;
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+        self.was_enabled = false;
+    }
+
+    /// Process a cumulative gyro delta (in `0.01°` units) over `dt_us` microseconds.
+    /// Returns relative mouse counts `(dx, dy)` to combine into the batched `SendInput`.
+    #[inline]
+    pub fn process(
+        &mut self,
+        gyro_dx_cdeg: i16,
+        gyro_dy_cdeg: i16,
+        dt_us: u32,
+        enabled: bool,
+    ) -> (i32, i32) {
+        if !enabled {
+            if self.was_enabled {
+                self.reset();
+            }
+            return (0, 0);
+        }
+
+        // On the rising edge of `gyro_enable`, suppress any pre-toggle delta to prevent jumps.
+        if !self.was_enabled {
+            self.was_enabled = true;
+            self.est_rate_x_dps = 0.0;
+            self.est_rate_y_dps = 0.0;
+            self.smooth_x_dps = 0.0;
+            self.smooth_y_dps = 0.0;
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+            return (0, 0);
+        }
+
+        let dt_clamped_us = if dt_us == 0 {
+            2_500
+        } else {
+            dt_us.clamp(500, 100_000)
+        };
+        let dt_s = (dt_clamped_us as f32) * 1e-6;
+
+        let deg_x = (gyro_dx_cdeg as f32) * 0.01;
+        let deg_y = (gyro_dy_cdeg as f32) * 0.01;
+        let inst_rate_x = deg_x / dt_s;
+        let inst_rate_y = deg_y / dt_s;
+
+        // 1. Update 25 ms activity rate estimator on EVERY packet (including 0-delta packets)
+        //    so isolated 1-cdeg quantization ticks at 400 Hz don't falsely trip the deadzone.
+        let act_alpha = (dt_s / (Self::ACTIVITY_TAU_S + dt_s)).clamp(0.02, 1.0);
+        self.est_rate_x_dps += act_alpha * (inst_rate_x - self.est_rate_x_dps);
+        self.est_rate_y_dps += act_alpha * (inst_rate_y - self.est_rate_y_dps);
+
+        // 2. Online stillness bias tracking (adapts slowly only while phone is nearly still)
+        if (self.est_rate_x_dps - self.bias_x_dps).abs() <= Self::STILL_BIAS_THRESH_DPS
+            && (self.est_rate_y_dps - self.bias_y_dps).abs() <= Self::STILL_BIAS_THRESH_DPS
+        {
+            let bias_alpha = (dt_s / (Self::BIAS_TAU_S + dt_s)).clamp(0.002, 0.2);
+            self.bias_x_dps = (self.bias_x_dps + bias_alpha * (self.est_rate_x_dps - self.bias_x_dps))
+                .clamp(-Self::MAX_BIAS_DPS, Self::MAX_BIAS_DPS);
+            self.bias_y_dps = (self.bias_y_dps + bias_alpha * (self.est_rate_y_dps - self.bias_y_dps))
+                .clamp(-Self::MAX_BIAS_DPS, Self::MAX_BIAS_DPS);
+        }
+
+        // 3. Radial deadzone gated by bias-corrected activity speed (zero drift when still),
+        //    then applied directly to raw zero-lag deltas when smoothing == 0.0.
+        let est_cx = self.est_rate_x_dps - self.bias_x_dps;
+        let est_cy = self.est_rate_y_dps - self.bias_y_dps;
+        let est_speed = (est_cx * est_cx + est_cy * est_cy).sqrt();
+
+        let (dz_rate_x, dz_rate_y) = if self.deadzone_dps > 0.0 && est_speed <= self.deadzone_dps {
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+            (0.0, 0.0)
+        } else {
+            let scale = if self.deadzone_dps > 0.0 && est_speed > 1e-6 {
+                (est_speed - self.deadzone_dps) / est_speed
+            } else {
+                1.0
+            };
+            let raw_cx = inst_rate_x - self.bias_x_dps;
+            let raw_cy = inst_rate_y - self.bias_y_dps;
+            (raw_cx * scale, raw_cy * scale)
+        };
+
+        // 4. Optional low-pass filter (off by default when smoothing == 0.0)
+        let (out_rate_x, out_rate_y) = if self.smoothing > 0.0 {
+            let alpha = 1.0 - self.smoothing;
+            self.smooth_x_dps = alpha * dz_rate_x + self.smoothing * self.smooth_x_dps;
+            self.smooth_y_dps = alpha * dz_rate_y + self.smoothing * self.smooth_y_dps;
+            (self.smooth_x_dps, self.smooth_y_dps)
+        } else {
+            (dz_rate_x, dz_rate_y)
+        };
+
+        if out_rate_x == 0.0 && out_rate_y == 0.0 {
+            return (0, 0);
+        }
+
+        let fx = (out_rate_x * dt_s) * self.sens_x + self.rem_x;
+        let fy = (out_rate_y * dt_s) * self.sens_y + self.rem_y;
+        let ix = fx.trunc() as i32;
+        let iy = fy.trunc() as i32;
+        self.rem_x = fx - (ix as f32);
+        self.rem_y = fy - (iy as f32);
+        (ix, iy)
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -151,7 +324,7 @@ mod win_impl {
     }
 
     /// Populate stack-allocated `batch` with Windows `INPUT` events for `delta` and scaled
-    /// mouse motion `(mouse_dx, mouse_dy)`. Returns the number of populated entries (`<= 64`).
+    /// mouse+gyro motion `(mouse_dx, mouse_dy)`. Returns the number of populated entries (`<= 64`).
     /// Zero allocations.
     #[inline]
     pub fn build_windows_inputs(
@@ -184,7 +357,7 @@ mod win_impl {
             }
         }
 
-        // 3. Combined relative mouse move + L/R/M mouse button transitions (no mouseData conflict)
+        // 3. Combined relative mouse+gyro move + L/R/M mouse button transitions
         let mut mouse_flags = MOUSE_EVENT_FLAGS(0);
         if mouse_dx != 0 || mouse_dy != 0 {
             mouse_flags |= MOUSEEVENTF_MOVE;
@@ -212,7 +385,7 @@ mod win_impl {
             count += 1;
         }
 
-        // 4. Mouse X1 / X2 buttons (each carries its own mouseData)
+        // 4. Mouse X1 / X2 buttons
         if (delta.buttons_pressed & (1u64 << buttons::MOUSE_X1)) != 0 && count < MAX_BATCH_INPUTS {
             batch[count] = make_mouse_input(0, 0, XBUTTON1_DATA, MOUSEEVENTF_XDOWN);
             count += 1;
@@ -244,12 +417,14 @@ mod win_impl {
     /// Real Windows `SendInput` injector (one batched call per packet, zero allocations).
     pub struct WindowsSendInputInjector {
         mouse: MouseAccumulator,
+        gyro: GyroProcessor,
     }
 
     impl WindowsSendInputInjector {
         pub fn new(settings: InjectionSettings) -> Self {
             Self {
                 mouse: MouseAccumulator::new(settings.mouse_sensitivity),
+                gyro: GyroProcessor::new(settings),
             }
         }
     }
@@ -257,7 +432,16 @@ mod win_impl {
     impl InputInjector for WindowsSendInputInjector {
         #[inline]
         fn inject_delta(&mut self, delta: &InputDelta) -> u32 {
-            let (dx, dy) = self.mouse.scale(delta.mouse_dx, delta.mouse_dy);
+            let (mdx, mdy) = self.mouse.scale(delta.mouse_dx, delta.mouse_dy);
+            let (gdx, gdy) = self.gyro.process(
+                delta.gyro_dx,
+                delta.gyro_dy,
+                delta.dt_us,
+                delta.gyro_enabled,
+            );
+            let dx = mdx.saturating_add(gdx);
+            let dy = mdy.saturating_add(gdy);
+
             let mut batch = [INPUT::default(); MAX_BATCH_INPUTS];
             let count = build_windows_inputs(delta, dx, dy, &mut batch);
             if count == 0 {
@@ -269,6 +453,7 @@ mod win_impl {
         #[inline]
         fn release_buttons(&mut self, held_buttons: u64) -> u32 {
             self.mouse.reset();
+            self.gyro.reset();
             if held_buttons == 0 {
                 return 0;
             }
@@ -306,9 +491,88 @@ mod tests {
         assert_eq!(total_x, 5);
         assert_eq!(total_y, -5);
 
-        // Unity sensitivity preserves exact integer deltas
         let mut acc1 = MouseAccumulator::new(1.0);
         assert_eq!(acc1.scale(17, -42), (17, -42));
+    }
+
+    /// M4 Acceptance Test: No drift accumulation when phone is still (deadzone + bias handling).
+    #[test]
+    fn m4_gyro_processor_zero_drift_when_stationary() {
+        let mut gyro = GyroProcessor::new(InjectionSettings {
+            gyro_sensitivity_x: 15.0,
+            gyro_sensitivity_y: 15.0,
+            gyro_deadzone_dps: 1.2,
+            gyro_smoothing: 0.0,
+            ..InjectionSettings::default()
+        });
+
+        // Enable gyro (rising edge emits 0)
+        assert_eq!(gyro.process(0, 0, 5_000, true), (0, 0));
+
+        // Simulate 1,000 stationary packets at 200 Hz (5 ms each) with a small constant MEMS drift
+        // (~0.8 deg/s -> 0.004 deg / 5ms -> ~1 cdeg every 2-3 packets, plus alternating jitter)
+        let mut total_dx = 0;
+        let mut total_dy = 0;
+        for i in 0..1000u32 {
+            // 0.8 deg/s = 0.4 cdeg per 5 ms -> send 1 cdeg every 3rd packet (0.67 deg/s)
+            let gx: i16 = if i % 3 == 0 { 1 } else { 0 };
+            let gy: i16 = if i % 4 == 0 { -1 } else { 0 };
+            let (dx, dy) = gyro.process(gx, gy, 5_000, true);
+            total_dx += dx;
+            total_dy += dy;
+        }
+        assert_eq!(total_dx, 0, "stationary gyro drifted horizontally by {total_dx}");
+        assert_eq!(total_dy, 0, "stationary gyro drifted vertically by {total_dy}");
+    }
+
+    /// M4 Acceptance Test: Active gyro moves cursor accurately, toggle reliably enables/disables,
+    /// and optional low-pass smoothing attenuates single-sample spikes.
+    #[test]
+    fn m4_gyro_processor_aiming_toggle_and_smoothing() {
+        let mut gyro = GyroProcessor::new(InjectionSettings {
+            gyro_sensitivity_x: 10.0,
+            gyro_sensitivity_y: 20.0,
+            gyro_deadzone_dps: 1.0,
+            gyro_smoothing: 0.0,
+            ..InjectionSettings::default()
+        });
+
+        // Disabled -> large motion produces zero output
+        assert_eq!(gyro.process(500, -500, 5_000, false), (0, 0));
+
+        // Rising edge of toggle -> suppresses stale jump
+        assert_eq!(gyro.process(200, -200, 5_000, true), (0, 0));
+
+        // Deliberate turn: 10 degrees right (1000 cdeg) over 100 ms (20 packets x 50 cdeg @ 5 ms = 100 deg/s)
+        let mut total_dx = 0;
+        let mut total_dy = 0;
+        for _ in 0..20 {
+            let (dx, dy) = gyro.process(50, -25, 5_000, true);
+            total_dx += dx;
+            total_dy += dy;
+        }
+        // ~10 deg * 10 counts/deg = ~99 (minus 1 deg/s deadzone over 0.1s), Y ~ -5 deg * 20 = ~ -99
+        assert!(total_dx > 90 && total_dx <= 105, "unexpected total_dx={total_dx}");
+        assert!(total_dy < -90 && total_dy >= -105, "unexpected total_dy={total_dy}");
+
+        // Toggle OFF -> immediately stops output
+        assert_eq!(gyro.process(300, 300, 5_000, false), (0, 0));
+
+        // Optional smoothing attenuates first step response vs unsmoothed
+        let mut smooth_gyro = GyroProcessor::new(InjectionSettings {
+            gyro_sensitivity_x: 10.0,
+            gyro_sensitivity_y: 10.0,
+            gyro_deadzone_dps: 0.0,
+            gyro_smoothing: 0.6,
+            ..InjectionSettings::default()
+        });
+        assert_eq!(smooth_gyro.process(0, 0, 5_000, true), (0, 0));
+        let (first_smooth, _) = smooth_gyro.process(100, 0, 5_000, true);
+        // Unsmoothed 1.00 deg * 10 = 10; with 0.6 smoothing -> alpha=0.4 -> ~4 counts (3 or 4 after f32 trunc)
+        assert!(
+            (3..=4).contains(&first_smooth),
+            "expected attenuated step 3..=4, got {first_smooth}"
+        );
     }
 
     #[cfg(windows)]
@@ -337,16 +601,14 @@ mod tests {
 
         let mut batch = [INPUT::default(); MAX_BATCH_INPUTS];
         let n = build_windows_inputs(&delta, delta.mouse_dx, delta.mouse_dy, &mut batch);
-        assert_eq!(n, 5); // KeyW down, ArrowUp up, combined move+LMB+RMB, X1 down, wheel
+        assert_eq!(n, 5);
 
-        // 0: KeyW down (scancode 0x11, non-extended)
         assert_eq!(batch[0].r#type, INPUT_KEYBOARD);
         unsafe {
             assert_eq!(batch[0].Anonymous.ki.wScan, 0x0011);
             assert_eq!(batch[0].Anonymous.ki.dwFlags, KEYEVENTF_SCANCODE);
         }
 
-        // 1: ArrowUp up (scancode 0xE048 -> wScan 0x48 + EXTENDEDKEY + KEYUP)
         assert_eq!(batch[1].r#type, INPUT_KEYBOARD);
         unsafe {
             assert_eq!(batch[1].Anonymous.ki.wScan, 0x0048);
@@ -356,7 +618,6 @@ mod tests {
             );
         }
 
-        // 2: Relative mouse move + LMB down + RMB up combined
         assert_eq!(batch[2].r#type, INPUT_MOUSE);
         unsafe {
             assert_eq!(batch[2].Anonymous.mi.dx, 12);
@@ -367,14 +628,12 @@ mod tests {
             );
         }
 
-        // 3: X1 down
         assert_eq!(batch[3].r#type, INPUT_MOUSE);
         unsafe {
             assert_eq!(batch[3].Anonymous.mi.mouseData, 1);
             assert_eq!(batch[3].Anonymous.mi.dwFlags, MOUSEEVENTF_XDOWN);
         }
 
-        // 4: Wheel +2 ticks = +240
         assert_eq!(batch[4].r#type, INPUT_MOUSE);
         unsafe {
             assert_eq!(batch[4].Anonymous.mi.mouseData as i32, 240);

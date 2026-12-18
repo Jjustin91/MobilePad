@@ -113,5 +113,18 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** `MdnsDiscovery.kt` branches on `Build.VERSION.SDK_INT >= 34` to use `NsdManager.registerServiceInfoCallback` (falling back to `resolveService` on API 24–33) and acquires `WifiManager.MulticastLock` while browsing `_mobilepad._tcp.`.
 - **Why:** Avoids deprecated NSD callbacks on Android 14/15 devices (such as POCO F5 Android 15) and prevents OEM Wi-Fi filters from dropping mDNS multicast replies.
 
+---
+
+## M4 Decisions
+
+### 24. Wire bit 15 (`GYRO_ENABLE`) and display-aligned `gyro_x/y/z` sign convention
+- **Decision:** Assigned previously reserved bit 15 of `buttons` (`0x8000`) to `GYRO_ENABLE`. `SensorThread.kt` remaps raw Android gyroscope rates `[ωx, ωy, ωz]` according to `Display.rotation` (`ROTATION_0/90/180/270`) using $\dot{\vec{n}} = \vec{\omega} \times (0, 0, -1)$ so wire `gyro_x` is always display-right (`+dx`) and `gyro_y` is always display-down (`+dy`) regardless of phone orientation.
+- **Why:** Keeps aiming direction consistent in portrait, landscape-left, and landscape-right while leaving all sensitivity, deadzone, bias, and smoothing parameters on the PC.
+
+### 25. PC 25 ms stillness/bias gate over 400 Hz `0.01°` gyro quantization
+- **Decision:** Because a single quantized `±1 cdeg` (`0.01°`) increment over a 2.5 ms (400 Hz) packet has an instantaneous rate of `4.0 deg/s`, `GyroProcessor` tracks a 25 ms activity/bias estimator across all packets (including `0`-delta packets) to gate the radial deadzone (`1.2 deg/s` default), then scales the raw un-smoothed angle delta when `gyro_smoothing == 0.0`.
+- **Why:** Guarantees zero drift accumulation when stationary at 400 Hz while adding zero smoothing lag during active aiming.
+
+
 
 
