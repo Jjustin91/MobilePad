@@ -73,3 +73,24 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** Kept dynamic JSON layouts out of M1 (reserved for M2) and rendered hardcoded `W/A/S/D`, `SPACE`, `LMB`, `RMB`, and a relative mouse drag pad directly in `ControllerView.kt` using preallocated arrays and `requestUnbufferedDispatch` + historical samples. Added `PacketWriterInstrumentedTest.kt` using SDK 58's `androidx.test.ext:junit:1.3.0` and `androidx.test:runner:1.7.0` (`androidTestImplementation` only).
 - **Why:** Enables immediate end-to-end PC keyboard/mouse injection and 30%-loss testing on real hardware while strictly staying within Milestone M1 scope.
 
+---
+
+## M2 Decisions
+
+### 16. Compact binary layout format (`MPL1`)
+- **Decision:** Defined a fixed-stride little-endian binary format (`MPL1`): 8-byte header (`magic="MPL1"`, `version=1`, `mode`, `orientation`, `element_count <= 64`) followed by 48-byte fixed element records (`type`, `shape`, `behavior`, `flags`, `action_kind`, `param0`, `param1`, `label_len`, `x/y/w/h/deadzone` `f32`, `reserved`, 16-byte padded UTF-8 label).
+- **Why:** Allows single-pass parsing off the hot path in `CompiledLayout.kt`, flat primitive arrays for zero-allocation hit-testing/drawing in `ControllerView.kt`, and atomic live layout swaps without touching or restarting `SenderThread`.
+
+### 17. Reverse-Z hit-testing order
+- **Decision:** Elements are drawn in array order (`0..count-1`) and hit-tested in reverse order (`count-1 downTo 0`).
+- **Why:** Lets FPS layouts place a large background Look touchpad first and overlay action buttons (Fire/Aim/Jump) on top of it so tapping a button wins over the underlying touchpad.
+
+### 18. Zero-allocation ~30 ms `tap` pulse implementation
+- **Decision:** Implemented button `behavior: "tap"` via lock-free `tapButtons: AtomicLong` + `tapDeadlinesNs: AtomicLongArray(64)` in `InputEngine.kt`, expired directly in `SenderThread.runSenderLoop()` with `sleepNs` clamped to the earliest active tap deadline.
+- **Why:** Achieves accurate ~30 ms button pulses without `Handler.postDelayed`, `Runnable` allocations, locks, or extra threads in `onTouchEvent`.
+
+### 19. Analog stick Y-axis & WASD 8-way diagonal threshold
+- **Decision:** Inverted screen Y (`ay = -uy * scaled * 32767`) for analog `left_stick`/`right_stick` so pushing a thumb UP outputs positive Y (Xbox 360 / XInput / ViGEm standard). For `wasd` joysticks and `dpad`, used `sin(22.5°) ≈ 0.3827` on the unit direction vector beyond the radial deadzone so cardinal and 45° diagonal inputs (e.g. W+D) activate evenly across octants.
+- **Why:** Matches standard PC game & Xbox controller conventions and gives natural 8-way movement on touchscreens.
+
+
