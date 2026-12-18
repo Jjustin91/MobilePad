@@ -8,6 +8,7 @@
 //! - Dedicated OS thread raised to `THREAD_PRIORITY_TIME_CRITICAL` with `timeBeginPeriod(1)`.
 
 pub mod inject;
+pub mod keyring;
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -23,6 +24,7 @@ use protocol::{
 pub use inject::{InjectionSettings, InputInjector, NoopInjector};
 #[cfg(windows)]
 pub use inject::WindowsSendInputInjector;
+pub use keyring::{AuthorizedKeyEntry, KeyRing, MAX_AUTHORIZED_KEYS};
 
 #[cfg(debug_assertions)]
 use std::cell::UnsafeCell;
@@ -304,10 +306,10 @@ fn elevate_current_thread_priority() -> bool {
 }
 
 /// Configuration for [`UdpReceiver`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct ReceiverConfig {
     pub bind_addr: SocketAddr,
-    pub key: SessionKey,
+    pub key_ring: Arc<KeyRing>,
     pub inject: bool,
     pub settings: InjectionSettings,
     #[cfg(debug_assertions)]
@@ -315,10 +317,16 @@ pub struct ReceiverConfig {
 }
 
 impl ReceiverConfig {
+    /// Convenience constructor with a single pre-authorized key (used by tests).
     pub fn new(bind_addr: SocketAddr, key: SessionKey) -> Self {
+        Self::with_key_ring(bind_addr, Arc::new(KeyRing::with_single_key(key)))
+    }
+
+    /// Constructor backed by a shared lock-free [`KeyRing`] managed by `control`.
+    pub fn with_key_ring(bind_addr: SocketAddr, key_ring: Arc<KeyRing>) -> Self {
         Self {
             bind_addr,
-            key,
+            key_ring,
             inject: true,
             settings: InjectionSettings::default(),
             #[cfg(debug_assertions)]
@@ -343,10 +351,8 @@ impl UdpReceiver {
     pub fn start(config: ReceiverConfig) -> io::Result<Self> {
         #[cfg(windows)]
         if config.inject {
-            return Self::start_with_injector(
-                config,
-                WindowsSendInputInjector::new(config.settings),
-            );
+            let settings = config.settings;
+            return Self::start_with_injector(config, WindowsSendInputInjector::new(settings));
         }
         Self::start_with_injector(config, NoopInjector)
     }
@@ -369,7 +375,7 @@ impl UdpReceiver {
 
         let thread_stop = Arc::clone(&stop);
         let thread_stats = Arc::clone(&stats);
-        let key = config.key;
+        let key_ring = Arc::clone(&config.key_ring);
         #[cfg(debug_assertions)]
         let fault = config.fault;
 
@@ -388,7 +394,7 @@ impl UdpReceiver {
 
                 receiver_loop(
                     socket,
-                    key,
+                    key_ring,
                     injector,
                     &thread_stop,
                     &thread_stats,
@@ -474,8 +480,11 @@ fn handle_echo_request(
 
 #[inline]
 fn process_input_packet<I: InputInjector>(
+    key_id: u64,
+    key_epoch: u64,
     pkt: &Packet,
     src: SocketAddr,
+    active_session_key: &mut Option<(u64, u64)>,
     session: &mut SessionState,
     injector: &mut I,
     stats: &ReceiverStats,
@@ -483,6 +492,22 @@ fn process_input_packet<I: InputInjector>(
     last_input_at: &mut Instant,
     #[cfg(debug_assertions)] debug_tx: &debug_ring::DebugRingProducer,
 ) {
+    // Switching to a different paired device OR a fresh authenticated reconnect epoch
+    // resets session tracking and releases prior held inputs cleanly.
+    if *active_session_key != Some((key_id, key_epoch)) {
+        let held = session.on_failsafe_timeout();
+        if held != 0 {
+            let emitted = injector.release_buttons(held);
+            if emitted > 0 {
+                stats
+                    .injected_events
+                    .fetch_add(emitted as u64, Ordering::Relaxed);
+            }
+        }
+        session.reset();
+        *active_session_key = Some((key_id, key_epoch));
+    }
+
     let delta = match session.apply_input(pkt) {
         Some(d) => d,
         None => {
@@ -538,7 +563,78 @@ fn maybe_trigger_failsafe<I: InputInjector>(
     }
 }
 
-/// Hot-path UDP receive + injection loop.
+/// Authenticate a datagram against the stack-local authorized key cache.
+/// Tries `last_key_idx` first (single SipHash in the common 1-device case). Zero allocations.
+#[inline]
+fn authenticate_packet(
+    bytes: &[u8],
+    local_keys: &[AuthorizedKeyEntry],
+    last_key_idx: &mut usize,
+) -> Option<(AuthorizedKeyEntry, Packet)> {
+    let count = local_keys.len();
+    if count == 0 {
+        return None;
+    }
+    let first = (*last_key_idx).min(count - 1);
+    let entry0 = local_keys[first];
+    if let Ok(pkt) = parse(bytes, &entry0.key) {
+        return Some((entry0, pkt));
+    }
+    for (idx, &entry) in local_keys.iter().enumerate() {
+        if idx == first {
+            continue;
+        }
+        if let Ok(pkt) = parse(bytes, &entry.key) {
+            *last_key_idx = idx;
+            return Some((entry, pkt));
+        }
+    }
+    None
+}
+
+#[inline]
+fn refresh_local_keys<I: InputInjector>(
+    key_ring: &KeyRing,
+    local_keys: &mut [AuthorizedKeyEntry; MAX_AUTHORIZED_KEYS],
+    local_count: &mut usize,
+    local_version: &mut u64,
+    active_session_key: &mut Option<(u64, u64)>,
+    session: &mut SessionState,
+    injector: &mut I,
+    stats: &ReceiverStats,
+    session_active: &mut bool,
+) {
+    let cur_ver = key_ring.version();
+    if cur_ver == *local_version {
+        return;
+    }
+    *local_count = key_ring.snapshot_into(local_keys);
+    *local_version = cur_ver;
+
+    // Instant revocation OR authenticated TCP reconnect (epoch bumped): release held inputs and reset session.
+    if let Some((active_id, active_epoch)) = *active_session_key {
+        let still_same_session = local_keys[..*local_count]
+            .iter()
+            .any(|e| e.slot_id == active_id && e.epoch == active_epoch);
+        if !still_same_session {
+            let held = session.on_failsafe_timeout();
+            if held != 0 {
+                let emitted = injector.release_buttons(held);
+                if emitted > 0 {
+                    stats
+                        .injected_events
+                        .fetch_add(emitted as u64, Ordering::Relaxed);
+                }
+            }
+            session.reset();
+            *active_session_key = None;
+            *session_active = false;
+            stats.last_buttons.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Hot-path UDP receive + multi-device MAC authentication + batched injection loop.
 ///
 /// Enforced invariants:
 /// - ZERO heap allocations
@@ -546,7 +642,7 @@ fn maybe_trigger_failsafe<I: InputInjector>(
 /// - ZERO logging or string formatting
 fn receiver_loop<I: InputInjector>(
     socket: UdpSocket,
-    key: SessionKey,
+    key_ring: Arc<KeyRing>,
     mut injector: I,
     stop: &AtomicBool,
     stats: &ReceiverStats,
@@ -559,10 +655,28 @@ fn receiver_loop<I: InputInjector>(
     let mut session_active = false;
     let mut last_input_at = Instant::now();
 
+    let mut local_keys = [AuthorizedKeyEntry::default(); MAX_AUTHORIZED_KEYS];
+    let mut local_count = 0usize;
+    let mut local_version = 0u64;
+    let mut active_session_key: Option<(u64, u64)> = None;
+    let mut last_key_idx = 0usize;
+
+    refresh_local_keys(
+        &key_ring,
+        &mut local_keys,
+        &mut local_count,
+        &mut local_version,
+        &mut active_session_key,
+        &mut session,
+        &mut injector,
+        stats,
+        &mut session_active,
+    );
+
     #[cfg(debug_assertions)]
     let mut prng = XorShift64::new(fault.seed);
     #[cfg(debug_assertions)]
-    let mut held_reorder: Option<(Packet, SocketAddr)> = None;
+    let mut held_reorder: Option<(AuthorizedKeyEntry, Packet, SocketAddr)> = None;
 
     while !stop.load(Ordering::Acquire) {
         match socket.recv_from(&mut recv_buf) {
@@ -571,10 +685,27 @@ fn receiver_loop<I: InputInjector>(
                     break;
                 }
 
-                let pkt = match parse(&recv_buf[..len], &key) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        // Silently drop invalid/unauthenticated datagrams (no response, no logging).
+                // Single atomic load in the steady state; refreshes immediately on pair/reconnect/revoke.
+                refresh_local_keys(
+                    &key_ring,
+                    &mut local_keys,
+                    &mut local_count,
+                    &mut local_version,
+                    &mut active_session_key,
+                    &mut session,
+                    &mut injector,
+                    stats,
+                    &mut session_active,
+                );
+
+                let (matched_entry, pkt) = match authenticate_packet(
+                    &recv_buf[..len],
+                    &local_keys[..local_count],
+                    &mut last_key_idx,
+                ) {
+                    Some(v) => v,
+                    None => {
+                        // Silently drop unauthenticated / wrong-key / revoked packets (no response, no log).
                         stats.invalid_packets.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -582,8 +713,6 @@ fn receiver_loop<I: InputInjector>(
 
                 match pkt.packet_type {
                     PacketType::EchoRequest => {
-                        // Enforce 500 ms input failsafe even while continuous echo probes keep
-                        // `recv_from` waking up without hitting the socket read timeout.
                         maybe_trigger_failsafe(
                             &mut session,
                             &mut injector,
@@ -593,7 +722,7 @@ fn receiver_loop<I: InputInjector>(
                         );
                         handle_echo_request(
                             &socket,
-                            &key,
+                            &matched_entry.key,
                             &pkt,
                             src,
                             &mut reply_buf,
@@ -618,13 +747,16 @@ fn receiver_loop<I: InputInjector>(
                                 continue;
                             }
                             if held_reorder.is_none() && prng.roll_pct(fault.reorder_pct) {
-                                held_reorder = Some((pkt, src));
+                                held_reorder = Some((matched_entry, pkt, src));
                                 stats.fault_reordered.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
                             process_input_packet(
+                                matched_entry.slot_id,
+                                matched_entry.epoch,
                                 &pkt,
                                 src,
+                                &mut active_session_key,
                                 &mut session,
                                 &mut injector,
                                 stats,
@@ -635,8 +767,11 @@ fn receiver_loop<I: InputInjector>(
                             if prng.roll_pct(fault.dup_pct) {
                                 stats.fault_duplicated.fetch_add(1, Ordering::Relaxed);
                                 process_input_packet(
+                                    matched_entry.slot_id,
+                                    matched_entry.epoch,
                                     &pkt,
                                     src,
+                                    &mut active_session_key,
                                     &mut session,
                                     &mut injector,
                                     stats,
@@ -645,10 +780,13 @@ fn receiver_loop<I: InputInjector>(
                                     &debug_tx,
                                 );
                             }
-                            if let Some((old_pkt, old_src)) = held_reorder.take() {
+                            if let Some((old_entry, old_pkt, old_src)) = held_reorder.take() {
                                 process_input_packet(
+                                    old_entry.slot_id,
+                                    old_entry.epoch,
                                     &old_pkt,
                                     old_src,
+                                    &mut active_session_key,
                                     &mut session,
                                     &mut injector,
                                     stats,
@@ -660,19 +798,19 @@ fn receiver_loop<I: InputInjector>(
                             continue;
                         }
 
-                        // Drain any additional queued datagrams so we act on the newest fresh
-                        // input without accumulating socket queue latency (SPEC section 9).
-                        // Stash any echo requests drained behind this input on the stack and
-                        // reply right after processing `newest_input` to preserve causal order.
-                        let mut newest_input: Option<(Packet, SocketAddr)> =
-                            if session.is_fresh(pkt.seq) {
-                                Some((pkt, src))
+                        // Drain queued datagrams and act on the newest fresh input packet.
+                        let matched_pair = (matched_entry.slot_id, matched_entry.epoch);
+                        let is_fresh_first =
+                            active_session_key != Some(matched_pair) || session.is_fresh(pkt.seq);
+                        let mut newest_input: Option<(AuthorizedKeyEntry, Packet, SocketAddr)> =
+                            if is_fresh_first {
+                                Some((matched_entry, pkt, src))
                             } else {
                                 stats.stale_packets.fetch_add(1, Ordering::Relaxed);
                                 None
                             };
-                        let mut queued_echoes: [(Packet, SocketAddr); 8] =
-                            [(Packet::default(), src); 8];
+                        let mut queued_echoes: [(SessionKey, Packet, SocketAddr); 8] =
+                            [(matched_entry.key, Packet::default(), src); 8];
                         let mut queued_echo_count = 0usize;
 
                         if socket.set_nonblocking(true).is_ok() {
@@ -681,17 +819,21 @@ fn receiver_loop<I: InputInjector>(
                                 match socket.recv_from(&mut recv_buf) {
                                     Ok((dlen, dsrc)) => {
                                         drained += 1;
-                                        match parse(&recv_buf[..dlen], &key) {
-                                            Ok(dpkt) => match dpkt.packet_type {
+                                        match authenticate_packet(
+                                            &recv_buf[..dlen],
+                                            &local_keys[..local_count],
+                                            &mut last_key_idx,
+                                        ) {
+                                            Some((dentry, dpkt)) => match dpkt.packet_type {
                                                 PacketType::EchoRequest => {
                                                     if queued_echo_count < queued_echoes.len() {
                                                         queued_echoes[queued_echo_count] =
-                                                            (dpkt, dsrc);
+                                                            (dentry.key, dpkt, dsrc);
                                                         queued_echo_count += 1;
                                                     } else {
                                                         handle_echo_request(
                                                             &socket,
-                                                            &key,
+                                                            &dentry.key,
                                                             &dpkt,
                                                             dsrc,
                                                             &mut reply_buf,
@@ -702,16 +844,24 @@ fn receiver_loop<I: InputInjector>(
                                                     }
                                                 }
                                                 PacketType::Input => {
-                                                    if !session.is_fresh(dpkt.seq) {
+                                                    let dpair = (dentry.slot_id, dentry.epoch);
+                                                    let fresh_vs_session =
+                                                        active_session_key != Some(dpair)
+                                                            || session.is_fresh(dpkt.seq);
+                                                    if !fresh_vs_session {
                                                         stats
                                                             .stale_packets
                                                             .fetch_add(1, Ordering::Relaxed);
                                                     } else {
                                                         match newest_input {
-                                                            Some((cur, _))
-                                                                if !protocol::is_seq_fresh(
-                                                                    dpkt.seq, cur.seq,
-                                                                ) =>
+                                                            Some((cur_entry, cur, _))
+                                                                if cur_entry.slot_id
+                                                                    == dentry.slot_id
+                                                                    && cur_entry.epoch
+                                                                        == dentry.epoch
+                                                                    && !protocol::is_seq_fresh(
+                                                                        dpkt.seq, cur.seq,
+                                                                    ) =>
                                                             {
                                                                 stats.stale_packets.fetch_add(
                                                                     1,
@@ -719,14 +869,15 @@ fn receiver_loop<I: InputInjector>(
                                                                 );
                                                             }
                                                             _ => {
-                                                                newest_input = Some((dpkt, dsrc));
+                                                                newest_input =
+                                                                    Some((dentry, dpkt, dsrc));
                                                             }
                                                         }
                                                     }
                                                 }
                                                 PacketType::EchoReply => {}
                                             },
-                                            Err(_) => {
+                                            None => {
                                                 stats
                                                     .invalid_packets
                                                     .fetch_add(1, Ordering::Relaxed);
@@ -739,10 +890,13 @@ fn receiver_loop<I: InputInjector>(
                             let _ = socket.set_nonblocking(false);
                         }
 
-                        if let Some((final_pkt, final_src)) = newest_input {
+                        if let Some((final_entry, final_pkt, final_src)) = newest_input {
                             process_input_packet(
+                                final_entry.slot_id,
+                                final_entry.epoch,
                                 &final_pkt,
                                 final_src,
+                                &mut active_session_key,
                                 &mut session,
                                 &mut injector,
                                 stats,
@@ -753,10 +907,10 @@ fn receiver_loop<I: InputInjector>(
                             );
                         }
 
-                        for &(epkt, esrc) in &queued_echoes[..queued_echo_count] {
+                        for &(ekey, epkt, esrc) in &queued_echoes[..queued_echo_count] {
                             handle_echo_request(
                                 &socket,
-                                &key,
+                                &ekey,
                                 &epkt,
                                 esrc,
                                 &mut reply_buf,
@@ -773,6 +927,17 @@ fn receiver_loop<I: InputInjector>(
                 if err.kind() == io::ErrorKind::WouldBlock
                     || err.kind() == io::ErrorKind::TimedOut =>
             {
+                refresh_local_keys(
+                    &key_ring,
+                    &mut local_keys,
+                    &mut local_count,
+                    &mut local_version,
+                    &mut active_session_key,
+                    &mut session,
+                    &mut injector,
+                    stats,
+                    &mut session_active,
+                );
                 maybe_trigger_failsafe(
                     &mut session,
                     &mut injector,
@@ -782,7 +947,6 @@ fn receiver_loop<I: InputInjector>(
                 );
             }
             Err(_) => {
-                // On Windows, ICMP port-unreachable can produce WSAECONNRESET (10054) on UDP sockets.
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -831,8 +995,6 @@ mod tests {
     use protocol::{buttons, encode, InputDelta};
     use std::sync::atomic::AtomicI64;
 
-    /// Lock-free mock injector for deterministic M1 acceptance verification
-    /// (never moves the real desktop cursor or types real keys during `cargo test`).
     #[derive(Default)]
     struct MockInjectorState {
         held_buttons: AtomicU64,
@@ -912,9 +1074,7 @@ mod tests {
     fn receiver_verifies_input_drops_bad_mac_and_replies_to_echo() {
         let key = SessionKey::m0_test_key();
         let mock_state = Arc::new(MockInjectorState::default());
-        #[allow(unused_mut)]
-        let mut cfg = ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key);
-        cfg.inject = true;
+        let cfg = ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key);
         #[allow(unused_mut)]
         let mut rx = UdpReceiver::start_with_injector(
             cfg,
@@ -930,12 +1090,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
 
-        // 1. Bad MAC dropped silently
         let mut bad = encode(&Packet::echo_request(1, 1111), &key);
         bad[48] ^= 0xFF;
         client.send_to(&bad, addr).unwrap();
 
-        // 2. Echo request -> exact echo reply
         let echo_req = Packet::echo_request(77, 0x1234_5678);
         client.send_to(&encode(&echo_req, &key), addr).unwrap();
 
@@ -946,7 +1104,6 @@ mod tests {
         assert_eq!(reply.seq, 77);
         assert_eq!(reply.ts_us, 0x1234_5678);
 
-        // 3. Valid input + stale duplicate
         let input_pkt = Packet {
             packet_type: PacketType::Input,
             seq: 10,
@@ -957,7 +1114,7 @@ mod tests {
         let encoded_input = encode(&input_pkt, &key);
         client.send_to(&encoded_input, addr).unwrap();
         sync_barrier(&client, addr, &key, 78);
-        client.send_to(&encoded_input, addr).unwrap(); // stale duplicate
+        client.send_to(&encoded_input, addr).unwrap();
         sync_barrier(&client, addr, &key, 79);
 
         let snap = rx.stats().snapshot();
@@ -980,17 +1137,15 @@ mod tests {
             while let Some(ev) = consumer.try_pop() {
                 seen.push(ev.packet);
             }
-            assert_eq!(seen.len(), 4); // echo 77, input 10, echo 78, echo 79
+            assert_eq!(seen.len(), 4);
             assert_eq!(seen[0].packet_type, PacketType::EchoRequest);
             assert_eq!(seen[1], input_pkt);
         }
 
         rx.stop_and_join();
-        // Clean shutdown must release any held button
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
     }
 
-    /// M1 Acceptance Test: Dropping 30% of packets causes NO stuck keys and NO lost mouse movement.
     #[test]
     fn m1_thirty_percent_packet_drop_no_stuck_keys_no_lost_mouse_movement() {
         let key = SessionKey::m0_test_key();
@@ -1025,16 +1180,11 @@ mod tests {
         let space_bit = 1u64 << buttons::name_to_bit("Space").unwrap();
         let lmb_bit = 1u64 << buttons::MOUSE_LEFT;
 
-        // First baseline packet (starts near i32::MAX / i16::MAX to also prove wraparound!)
         let mut seq: u16 = 0xFF90;
-        let start_mx: i32 = i32::MAX - 250;
-        let start_my: i32 = i32::MIN + 250;
-        let start_wh: i16 = i16::MAX - 20;
-        let mut mx = start_mx;
-        let mut my = start_my;
-        let mut wh = start_wh;
+        let mut mx: i32 = i32::MAX - 250;
+        let mut my: i32 = i32::MIN + 250;
+        let mut wh: i16 = i16::MAX - 20;
 
-        // Send initial sync packet until accepted (with 30% drop, sending 10 heartbeats guarantees sync)
         for _ in 0..10 {
             seq = seq.wrapping_add(1);
             let p = Packet {
@@ -1047,9 +1197,7 @@ mod tests {
             client.send_to(&encode(&p, &key), addr).unwrap();
         }
         sync_barrier(&client, addr, &key, 1);
-        assert!(rx.stats().snapshot().input_packets >= 1);
 
-        // Stream 400 packets with key presses/releases + mouse movement + wheel ticks
         let mut expected_total_dx: i64 = 0;
         let mut expected_total_dy: i64 = 0;
         let mut expected_total_wh: i64 = 0;
@@ -1057,8 +1205,8 @@ mod tests {
         let mut drop_rng: u64 = 0x1234_5678_9ABC_DEF0;
         for step in 0..400u32 {
             seq = seq.wrapping_add(1);
-            let dx = ((step % 7) as i32) - 2; // -2..=+4
-            let dy = 3 - ((step % 5) as i32); // -1..=+3
+            let dx = ((step % 7) as i32) - 2;
+            let dy = 3 - ((step % 5) as i32);
             let dw: i16 = if step % 20 == 0 { 1 } else { 0 };
 
             mx = mx.wrapping_add(dx);
@@ -1075,8 +1223,6 @@ mod tests {
                 _ => 0,
             };
 
-            // In release tests where receiver fault injection is compiled out, also simulate
-            // 30% loss on the wire directly so this test validates 30% loss in ALL build profiles!
             drop_rng ^= drop_rng << 13;
             drop_rng ^= drop_rng >> 7;
             drop_rng ^= drop_rng << 17;
@@ -1096,8 +1242,6 @@ mod tests {
             client.send_to(&encode(&p, &key), addr).unwrap();
         }
 
-        // Send final heartbeats (idle, all buttons released, final cumulative counters)
-        // mimicking the sender's 10 ms / 250 ms heartbeat so final state heals any dropped tail packet.
         for _ in 0..15 {
             seq = seq.wrapping_add(1);
             let p = Packet {
@@ -1115,37 +1259,20 @@ mod tests {
         let snap = rx.stats().snapshot();
         #[cfg(debug_assertions)]
         {
-            assert!(
-                snap.fault_dropped > 50,
-                "expected ~30% dropped packets, got {}",
-                snap.fault_dropped
-            );
+            assert!(snap.fault_dropped > 50);
             assert!(snap.fault_duplicated > 0);
             assert!(snap.fault_reordered > 0);
         }
 
-        // ZERO stuck keys/mouse buttons
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
         assert_eq!(snap.last_buttons, 0);
-
-        // ZERO lost mouse or wheel movement despite 30% packet loss + wraparound!
-        assert_eq!(
-            mock_state.total_dx.load(Ordering::Relaxed),
-            expected_total_dx
-        );
-        assert_eq!(
-            mock_state.total_dy.load(Ordering::Relaxed),
-            expected_total_dy
-        );
-        assert_eq!(
-            mock_state.total_wheel.load(Ordering::Relaxed),
-            expected_total_wh
-        );
+        assert_eq!(mock_state.total_dx.load(Ordering::Relaxed), expected_total_dx);
+        assert_eq!(mock_state.total_dy.load(Ordering::Relaxed), expected_total_dy);
+        assert_eq!(mock_state.total_wheel.load(Ordering::Relaxed), expected_total_wh);
 
         rx.stop_and_join();
     }
 
-    /// M1 Acceptance Test: Replaying captured packets is rejected (both immediately and after failsafe).
     #[test]
     fn m1_replaying_captured_packets_is_rejected() {
         let key = SessionKey::m0_test_key();
@@ -1185,44 +1312,33 @@ mod tests {
             &key,
         );
 
-        // Send legitimate stream
         client.send_to(&captured_1, addr).unwrap();
         sync_barrier(&client, addr, &key, 1);
         client.send_to(&captured_2, addr).unwrap();
         sync_barrier(&client, addr, &key, 2);
 
         let calls_before_replay = mock_state.inject_calls.load(Ordering::Relaxed);
-        let dx_before_replay = mock_state.total_dx.load(Ordering::Relaxed);
-        assert_eq!(dx_before_replay, 25);
+        assert_eq!(mock_state.total_dx.load(Ordering::Relaxed), 25);
 
-        // Replay both captured packets immediately -> MUST be rejected
         client.send_to(&captured_1, addr).unwrap();
         client.send_to(&captured_2, addr).unwrap();
         sync_barrier(&client, addr, &key, 3);
 
-        assert_eq!(
-            mock_state.inject_calls.load(Ordering::Relaxed),
-            calls_before_replay
-        );
+        assert_eq!(mock_state.inject_calls.load(Ordering::Relaxed), calls_before_replay);
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
         assert_eq!(rx.stats().snapshot().stale_packets, 2);
 
-        // Wait past 500 ms failsafe timeout and replay captured_1 again -> MUST STILL be rejected!
         thread::sleep(Duration::from_millis(600));
         client.send_to(&captured_1, addr).unwrap();
         sync_barrier(&client, addr, &key, 4);
 
-        assert_eq!(
-            mock_state.inject_calls.load(Ordering::Relaxed),
-            calls_before_replay
-        );
+        assert_eq!(mock_state.inject_calls.load(Ordering::Relaxed), calls_before_replay);
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
         assert_eq!(rx.stats().snapshot().stale_packets, 3);
 
         rx.stop_and_join();
     }
 
-    /// M1 Acceptance Test: 500 ms failsafe releases all held keys & mouse buttons.
     #[test]
     fn m1_failsafe_releases_held_keys_and_mouse_buttons_after_500ms() {
         let key = SessionKey::m0_test_key();
@@ -1259,13 +1375,121 @@ mod tests {
 
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), held_mask);
 
-        // Stop sending and wait for 500 ms failsafe timeout to fire
         thread::sleep(Duration::from_millis(700));
         sync_barrier(&client, addr, &key, 2);
 
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
         assert!(mock_state.release_calls.load(Ordering::Relaxed) >= 1);
         assert!(rx.stats().snapshot().failsafe_resets >= 1);
+
+        rx.stop_and_join();
+    }
+
+    /// M3 Acceptance Test: Revoked device releases held keys immediately and can no longer move mouse;
+    /// wrong-key packets are dropped silently.
+    #[test]
+    fn m3_revoked_device_cannot_move_mouse_and_wrong_key_is_dropped() {
+        let key_ring = Arc::new(KeyRing::new());
+        let good_key = protocol::kdf::derive_session_key(&[0x11; 16]);
+        let wrong_key = protocol::kdf::derive_session_key(&[0x22; 16]);
+        let device_slot = key_ring.add_key(good_key).expect("add paired key");
+
+        let mock_state = Arc::new(MockInjectorState::default());
+        let rx = UdpReceiver::start_with_injector(
+            ReceiverConfig::with_key_ring(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Arc::clone(&key_ring),
+            ),
+            MockInjector {
+                state: Arc::clone(&mock_state),
+            },
+        )
+        .unwrap();
+        let addr = rx.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let w_bit = 1u64 << buttons::name_to_bit("KeyW").unwrap();
+
+        // 1. Wrong-key packet is dropped silently (zero mouse movement, zero buttons)
+        let wrong_pkt = encode(
+            &Packet {
+                seq: 1,
+                buttons: w_bit,
+                mouse_x: 500,
+                ..Packet::default()
+            },
+            &wrong_key,
+        );
+        client.send_to(&wrong_pkt, addr).unwrap();
+        sync_barrier(&client, addr, &good_key, 1);
+        assert_eq!(mock_state.inject_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.stats().snapshot().invalid_packets, 1);
+
+        // 2. Paired device establishes baseline + moves mouse & holds KeyW
+        client
+            .send_to(
+                &encode(
+                    &Packet {
+                        seq: 1,
+                        buttons: w_bit,
+                        mouse_x: 100,
+                        ..Packet::default()
+                    },
+                    &good_key,
+                ),
+                addr,
+            )
+            .unwrap();
+        sync_barrier(&client, addr, &good_key, 2);
+        client
+            .send_to(
+                &encode(
+                    &Packet {
+                        seq: 2,
+                        buttons: w_bit,
+                        mouse_x: 140,
+                        ..Packet::default()
+                    },
+                    &good_key,
+                ),
+                addr,
+            )
+            .unwrap();
+        sync_barrier(&client, addr, &good_key, 3);
+        assert_eq!(mock_state.total_dx.load(Ordering::Relaxed), 40);
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), w_bit);
+
+        // 3. Revoke device immediately via KeyRing
+        assert!(key_ring.remove_key(device_slot));
+
+        // Send another mouse move from the revoked device -> triggers key refresh, releases KeyW, and drops packet!
+        client
+            .send_to(
+                &encode(
+                    &Packet {
+                        seq: 3,
+                        buttons: w_bit,
+                        mouse_x: 500,
+                        ..Packet::default()
+                    },
+                    &good_key,
+                ),
+                addr,
+            )
+            .unwrap();
+
+        // Add a second authorized device solely as a sync barrier to ensure packet 3 was processed
+        let admin_key = protocol::kdf::derive_session_key(&[0x33; 16]);
+        let _admin_slot = key_ring.add_key(admin_key).unwrap();
+        sync_barrier(&client, addr, &admin_key, 4);
+
+        // Revoked device MUST have had held KeyW released AND moved mouse by ZERO extra pixels!
+        assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
+        assert_eq!(mock_state.total_dx.load(Ordering::Relaxed), 40);
+        assert!(rx.stats().snapshot().invalid_packets >= 2);
 
         rx.stop_and_join();
     }

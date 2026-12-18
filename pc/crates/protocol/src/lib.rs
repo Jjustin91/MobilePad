@@ -7,6 +7,8 @@
 use core::hash::Hasher;
 use siphasher::sip::SipHasher24;
 
+pub mod kdf;
+
 /// Protocol major version encoded in the high nibble of `ver_type`.
 pub const PROTOCOL_VERSION: u8 = 1;
 
@@ -163,7 +165,7 @@ pub enum ParseError {
 }
 
 /// Pre-parsed 128-bit SipHash-2-4 session key (`k0`, `k1` in little-endian).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SessionKey {
     pub k0: u64,
     pub k1: u64,

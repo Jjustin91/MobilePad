@@ -1,0 +1,11 @@
+C:\Users\jonat\Documents\mobilepad\pc\target\debug\build\socket2/16f43f7dec07e79c\out\socket2-16f43f7dec07e79c.d: C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\lib.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockaddr.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\socket.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockref.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sys\windows.rs
+
+C:\Users\jonat\Documents\mobilepad\pc\target\debug\build\socket2/16f43f7dec07e79c\out\libsocket2-16f43f7dec07e79c.rlib: C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\lib.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockaddr.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\socket.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockref.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sys\windows.rs
+
+C:\Users\jonat\Documents\mobilepad\pc\target\debug\build\socket2/16f43f7dec07e79c\out\libsocket2-16f43f7dec07e79c.rmeta: C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\lib.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockaddr.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\socket.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockref.rs C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sys\windows.rs
+
+C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\lib.rs:
+C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockaddr.rs:
+C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\socket.rs:
+C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sockref.rs:
+C:\Users\jonat\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\socket2-0.6.7\src\sys\windows.rs:

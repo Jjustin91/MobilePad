@@ -217,3 +217,30 @@ d0
 00 00 00 00 00 00 00 00 00 19 eb ae 7d 0d 88 ef
 bf
 ```
+
+### Vector 5 — HKDF-SHA256 Session Key Derivation & TCP `HELLO` Proof (M3+)
+
+Per SPEC section 5 & RFC 5869:
+- `secret` (16 bytes): `00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f` (`base64url = AAECAwQFBgcICQoLDA0ODw`)
+- `salt`: empty (`[0u8; 32]` per RFC 5869 §2.2)
+- `info`: `"mobilepad v1"` (12 ASCII bytes)
+- **Derived 16-byte session key (`HKDF-SHA256[0..16]`):**
+  ```text
+  25 e0 76 1e bb c1 7e de 88 91 f3 e7 ed ef da 65
+  ```
+- **TCP `HELLO` proof** (`SipHash-2-4(session_key, "mobilepad-hello:" || device_id)`, LE hex) for `device_id = "device-test-01"`:
+  ```text
+  9927a0ae12d86d12
+  ```
+
+---
+
+## 5. Pairing & Control Handshake (TCP `47800`, mDNS `_mobilepad._tcp.local.`)
+
+- **QR URI:** `mobilepad://<pc_ip>:<tcp_port>?s=<base64url_secret>&n=<url_encoded_pc_name>`
+- **mDNS service:** `_mobilepad._tcp.local.` advertising TCP port `47800` with TXT properties `v=1`, `udp=<udp_port>`, `name=<pc_name>`.
+- **TCP line-delimited protocol (off hot path):**
+  - Client sends: `HELLO {"device_id":"<id>","device_name":"<name>","protocol_version":1,"proof":"<16-hex>"}\n`
+  - Server replies on authorized pair/reconnect: `OK {"udp_port":47801,"pc_name":"<pc_name>"}\n`
+  - Server replies on unauthorized/revoked/bad version: `ERR {"code":"<reason>","message":"<detail>"}\n`
+

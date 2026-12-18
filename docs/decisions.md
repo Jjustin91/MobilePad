@@ -93,4 +93,25 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** Inverted screen Y (`ay = -uy * scaled * 32767`) for analog `left_stick`/`right_stick` so pushing a thumb UP outputs positive Y (Xbox 360 / XInput / ViGEm standard). For `wasd` joysticks and `dpad`, used `sin(22.5°) ≈ 0.3827` on the unit direction vector beyond the radial deadzone so cardinal and 45° diagonal inputs (e.g. W+D) activate evenly across octants.
 - **Why:** Matches standard PC game & Xbox controller conventions and gives natural 8-way movement on touchscreens.
 
+---
+
+## M3 Decisions
+
+### 20. Zero unapproved crates for HKDF-SHA256, CSPRNG, Base64url, and TCP JSON
+- **Decision:** Implemented RFC 5869 HKDF-SHA256 (verified against FIPS 180-4 SHA-256 and RFC 5869 Appendix A.1), Base64url, and flat TCP line-JSON parsing directly in `pc/crates/protocol` & `pc/crates/control`, and used Windows `BCryptGenRandom` via the already-approved `windows` crate (`Win32_Security_Cryptography`). On Android, used built-in `javax.crypto.Mac("HmacSHA256")`, `java.net.Socket`, and `android.net.nsd.NsdManager`.
+- **Why:** Keeps dependencies strictly within `SPEC.md` section 2 (`windows`, `mdns-sd`, `siphasher`, `qrcode`, `tokio`, `expo-secure-store`, `expo-camera`).
+
+### 21. Proof-of-possession TCP `HELLO` & one-time QR token consumption
+- **Decision:** The phone never sends the raw 128-bit pairing secret over TCP; instead it derives `session_key = HKDF-SHA256(secret, "mobilepad v1")` and sends `proof = SipHash-2-4(session_key, "mobilepad-hello:" || device_id)` in `HELLO`. Once a phone pairs against an active QR code, the one-time QR secret is consumed until the user runs `pair` again.
+- **Why:** Prevents passive sniffing of the raw secret on LAN and blocks unauthorized devices from pairing silently or reusing a stale QR code.
+
+### 22. Lock-free multi-device `KeyRing` with instant revocation on the PC receiver hot path
+- **Decision:** Shared an `Arc<KeyRing>` (16 atomic key slots + monotonic `version: AtomicU64`) between the Tokio control server and the `TIME_CRITICAL` receiver thread. The receiver performs a single `Acquire` load of `version` and refreshes a stack-local cache only on pair/revoke events; if the active device was revoked, held inputs are released immediately and all subsequent packets from that key are silently dropped.
+- **Why:** Preserves zero locks, zero allocations, and zero logging in `receiver_loop` while guaranteeing a revoked device can immediately no longer move the mouse or hold keys.
+
+### 23. Android mDNS API 34+ compatibility & `MulticastLock`
+- **Decision:** `MdnsDiscovery.kt` branches on `Build.VERSION.SDK_INT >= 34` to use `NsdManager.registerServiceInfoCallback` (falling back to `resolveService` on API 24–33) and acquires `WifiManager.MulticastLock` while browsing `_mobilepad._tcp.`.
+- **Why:** Avoids deprecated NSD callbacks on Android 14/15 devices (such as POCO F5 Android 15) and prevents OEM Wi-Fi filters from dropping mDNS multicast replies.
+
+
 

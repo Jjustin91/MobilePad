@@ -1,24 +1,38 @@
-//! MobilePad PC Companion CLI (Milestone M1)
+//! MobilePad PC Companion CLI (Milestone M3)
 //!
-//! Binds UDP 47801 (configurable), verifies packets with the fixed test key,
-//! replies to echo requests (`0x2` -> `0x3`), and injects keyboard/mouse input
-//! via batched Windows `SendInput` on a dedicated `TIME_CRITICAL` receiver thread.
-//! Debug builds also print decoded packets off the hot path and support fault injection.
+//! - UDP receiver on dedicated `TIME_CRITICAL` thread (port 47801) backed by lock-free `KeyRing`
+//! - Async TCP pairing & reconnect server (port 47800) + mDNS `_mobilepad._tcp.local.`
+//! - Terminal QR code pairing + visible paired-devices list with instant `revoke`
 
+use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use protocol::{SessionKey, DEFAULT_UDP_PORT};
+use control::{
+    default_data_dir, detect_best_lan_ipv4, detect_pc_name, ControlConfig, ControlEvent,
+    ControlServer, PairedDeviceStore, MDNS_SERVICE_TYPE,
+};
+use protocol::{SessionKey, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 #[cfg(debug_assertions)]
 use receiver::FaultInjectionConfig;
-use receiver::{install_ctrl_c_handler, InjectionSettings, ReceiverConfig, UdpReceiver};
+use receiver::{install_ctrl_c_handler, InjectionSettings, KeyRing, ReceiverConfig, UdpReceiver};
 
 struct CliOptions {
-    bind_addr: SocketAddr,
+    bind_ip: IpAddr,
+    udp_port: u16,
+    tcp_port: u16,
+    advertise_ip: IpAddr,
+    pc_name: String,
+    data_dir: PathBuf,
     inject: bool,
     sensitivity: f32,
+    enable_mdns: bool,
+    dev_test_key: bool,
+    show_qr_on_start: bool,
     quiet_echo: bool,
     #[cfg(debug_assertions)]
     fault: FaultInjectionConfig,
@@ -35,10 +49,17 @@ fn parse_pct(flag: &str, val: &str) -> Result<u8, String> {
 }
 
 fn parse_args() -> Result<CliOptions, String> {
-    let mut port: u16 = DEFAULT_UDP_PORT;
-    let mut ip: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut bind_ip: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut udp_port: u16 = DEFAULT_UDP_PORT;
+    let mut tcp_port: u16 = DEFAULT_TCP_PORT;
+    let mut advertise_ip: Option<IpAddr> = None;
+    let mut pc_name = detect_pc_name();
+    let mut data_dir = default_data_dir();
     let mut inject = true;
     let mut sensitivity: f32 = 1.0;
+    let mut enable_mdns = true;
+    let mut dev_test_key = false;
+    let mut show_qr_on_start = false;
     let mut quiet_echo = false;
     #[cfg(debug_assertions)]
     let mut fault = FaultInjectionConfig::default();
@@ -48,17 +69,36 @@ fn parse_args() -> Result<CliOptions, String> {
         match arg.as_str() {
             "--port" | "-p" => {
                 let val = args.next().ok_or("Missing value for --port")?;
-                port = val
+                udp_port = val
                     .parse::<u16>()
-                    .map_err(|_| format!("Invalid port: {val}"))?;
+                    .map_err(|_| format!("Invalid UDP port: {val}"))?;
+            }
+            "--tcp-port" => {
+                let val = args.next().ok_or("Missing value for --tcp-port")?;
+                tcp_port = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid TCP port: {val}"))?;
             }
             "--bind" | "-b" => {
                 let val = args.next().ok_or("Missing value for --bind")?;
                 let parsed: SocketAddr = val
                     .parse()
                     .map_err(|_| format!("Invalid bind address (expected ip:port): {val}"))?;
-                ip = parsed.ip();
-                port = parsed.port();
+                bind_ip = parsed.ip();
+                udp_port = parsed.port();
+            }
+            "--advertise-ip" => {
+                let val = args.next().ok_or("Missing value for --advertise-ip")?;
+                advertise_ip = Some(
+                    val.parse::<IpAddr>()
+                        .map_err(|_| format!("Invalid IP address: {val}"))?,
+                );
+            }
+            "--name" => {
+                pc_name = args.next().ok_or("Missing value for --name")?;
+            }
+            "--data-dir" => {
+                data_dir = PathBuf::from(args.next().ok_or("Missing value for --data-dir")?);
             }
             "--sensitivity" | "-s" => {
                 let val = args.next().ok_or("Missing value for --sensitivity")?;
@@ -69,12 +109,11 @@ fn parse_args() -> Result<CliOptions, String> {
                     return Err(format!("--sensitivity must be > 0, got {sensitivity}"));
                 }
             }
-            "--no-inject" => {
-                inject = false;
-            }
-            "--quiet-echo" => {
-                quiet_echo = true;
-            }
+            "--no-inject" => inject = false,
+            "--no-mdns" => enable_mdns = false,
+            "--pair" => show_qr_on_start = true,
+            "--dev-test-key" => dev_test_key = true,
+            "--quiet-echo" => quiet_echo = true,
             #[cfg(debug_assertions)]
             "--drop-pct" => {
                 let val = args.next().ok_or("Missing value for --drop-pct")?;
@@ -91,13 +130,20 @@ fn parse_args() -> Result<CliOptions, String> {
                 fault.reorder_pct = parse_pct("--reorder-pct", &val)?;
             }
             "--help" | "-h" => {
-                println!("MobilePad PC Companion (M1)");
+                println!("MobilePad PC Companion (M3)");
                 println!("Usage: mobilepad-pc [OPTIONS]");
-                println!("  -p, --port <PORT>          UDP port to bind (default: {DEFAULT_UDP_PORT})");
-                println!("  -b, --bind <IP:PORT>       Explicit bind address (default: 0.0.0.0:{DEFAULT_UDP_PORT})");
+                println!("  -p, --port <PORT>          UDP input port (default: {DEFAULT_UDP_PORT})");
+                println!("      --tcp-port <PORT>      TCP pairing port (default: {DEFAULT_TCP_PORT})");
+                println!("  -b, --bind <IP:PORT>       Explicit UDP bind address");
+                println!("      --advertise-ip <IP>    IP embedded in QR code (auto-detected if omitted)");
+                println!("      --name <NAME>          PC display name in QR/mDNS");
+                println!("      --data-dir <DIR>       Directory for paired_devices.tsv");
                 println!("  -s, --sensitivity <FLOAT>  Mouse sensitivity multiplier (default: 1.0)");
-                println!("      --no-inject            Receive & verify packets without calling SendInput");
-                println!("      --quiet-echo           Suppress printing echo packets in debug builds");
+                println!("      --pair                 Always display a fresh pairing QR on startup");
+                println!("      --no-mdns              Disable mDNS advertisement");
+                println!("      --no-inject            Receive & verify without calling SendInput");
+                println!("      --dev-test-key         Also accept M0/M1 fixed test key (dev only)");
+                println!("      --quiet-echo           Suppress echo packet logs in debug builds");
                 #[cfg(debug_assertions)]
                 {
                     println!("      --drop-pct <0..100>    [DEBUG] Randomly drop N% of input packets");
@@ -117,13 +163,46 @@ fn parse_args() -> Result<CliOptions, String> {
     let _ = parse_pct;
 
     Ok(CliOptions {
-        bind_addr: SocketAddr::new(ip, port),
+        bind_ip,
+        udp_port,
+        tcp_port,
+        advertise_ip: advertise_ip.unwrap_or_else(|| IpAddr::V4(detect_best_lan_ipv4())),
+        pc_name,
+        data_dir,
         inject,
         sensitivity,
+        enable_mdns,
+        dev_test_key,
+        show_qr_on_start,
         quiet_echo,
         #[cfg(debug_assertions)]
         fault,
     })
+}
+
+fn print_paired_devices(store: &PairedDeviceStore) {
+    let devices = store.list();
+    println!("=== Paired Devices ({}) ===", devices.len());
+    if devices.is_empty() {
+        println!("  (none paired yet — scan the QR code or type `pair`)");
+    } else {
+        for (i, d) in devices.iter().enumerate() {
+            println!("  [{}] {}  (id: {})", i + 1, d.device_name, d.device_id);
+        }
+    }
+    println!();
+}
+
+fn print_pairing_qr(store: &PairedDeviceStore, advertise_ip: IpAddr, tcp_port: u16, pc_name: &str) {
+    match store.start_pairing(advertise_ip, tcp_port, pc_name) {
+        Ok(invite) => {
+            println!("=== Scan QR Code in MobilePad to Pair ===");
+            println!("{}", invite.qr_terminal);
+            println!("URI: {}", invite.uri);
+            println!("(For USB tethering, run with `--advertise-ip <USB_IP>` or enter IP manually in app)\n");
+        }
+        Err(e) => eprintln!("Failed to generate pairing QR: {e}"),
+    }
 }
 
 fn main() {
@@ -135,31 +214,81 @@ fn main() {
         }
     };
 
-    let key = SessionKey::m0_test_key();
-    let mut cfg = ReceiverConfig::new(opts.bind_addr, key);
-    cfg.inject = opts.inject;
-    cfg.settings = InjectionSettings {
+    let key_ring = Arc::new(KeyRing::new());
+    if opts.dev_test_key {
+        key_ring.add_key(SessionKey::m0_test_key());
+    }
+
+    let store = match PairedDeviceStore::load(&opts.data_dir, Arc::clone(&key_ring)) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("Failed to load paired devices from {:?}: {e}", opts.data_dir);
+            std::process::exit(1);
+        }
+    };
+
+    let udp_bind = SocketAddr::new(opts.bind_ip, opts.udp_port);
+    let mut rx_cfg = ReceiverConfig::with_key_ring(udp_bind, Arc::clone(&key_ring));
+    rx_cfg.inject = opts.inject;
+    rx_cfg.settings = InjectionSettings {
         mouse_sensitivity: opts.sensitivity,
     };
     #[cfg(debug_assertions)]
     {
-        cfg.fault = opts.fault;
+        rx_cfg.fault = opts.fault;
     }
 
     #[cfg(debug_assertions)]
-    let mut rx = match UdpReceiver::start(cfg) {
+    let mut rx = match UdpReceiver::start(rx_cfg) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Failed to bind UDP {}: {e}", opts.bind_addr);
+            eprintln!("Failed to bind UDP {udp_bind}: {e}");
             std::process::exit(1);
         }
     };
 
     #[cfg(not(debug_assertions))]
-    let rx = match UdpReceiver::start(cfg) {
+    let rx = match UdpReceiver::start(rx_cfg) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Failed to bind UDP {}: {e}", opts.bind_addr);
+            eprintln!("Failed to bind UDP {udp_bind}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let store_for_cb = Arc::clone(&store);
+    let ctrl = match ControlServer::start(
+        ControlConfig {
+            tcp_bind_addr: SocketAddr::new(opts.bind_ip, opts.tcp_port),
+            udp_port: rx.local_addr().port(),
+            pc_name: opts.pc_name.clone(),
+            advertise_ip: opts.advertise_ip,
+            enable_mdns: opts.enable_mdns,
+        },
+        Arc::clone(&store),
+        Arc::new(move |ev| match ev {
+            ControlEvent::NewlyPaired { device, peer } => {
+                println!(
+                    "\n[PAIR] Paired '{}' (id: {}) from {} — ready for UDP input!",
+                    device.device_name, device.device_id, peer
+                );
+                print_paired_devices(&store_for_cb);
+            }
+            ControlEvent::Reconnected { device, peer } => {
+                println!(
+                    "\n[CONN] Reconnected '{}' (id: {}) from {}",
+                    device.device_name, device.device_id, peer
+                );
+            }
+            ControlEvent::Rejected { peer, reason } => {
+                println!("\n[AUTH] Rejected TCP HELLO from {peer}: {reason}");
+            }
+        }),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to start TCP control server on port {}: {e}", opts.tcp_port);
+            rx.stop_and_join();
             std::process::exit(1);
         }
     };
@@ -170,8 +299,19 @@ fn main() {
     thread::sleep(Duration::from_millis(20));
     let init_stats = rx.stats().snapshot();
 
-    println!("MobilePad PC Companion (M1)");
-    println!("  UDP listening on : {}", rx.local_addr());
+    println!("MobilePad PC Companion (M3)");
+    println!("  PC Name          : {}", opts.pc_name);
+    println!("  UDP Input        : {}", rx.local_addr());
+    println!("  TCP Pairing      : {}", ctrl.local_tcp_addr());
+    println!("  Advertise IP     : {}", opts.advertise_ip);
+    println!(
+        "  mDNS             : {}",
+        if ctrl.mdns_active() {
+            format!("ACTIVE ({MDNS_SERVICE_TYPE})")
+        } else {
+            "disabled".to_string()
+        }
+    );
     println!(
         "  Input injection  : {}",
         if opts.inject {
@@ -181,25 +321,22 @@ fn main() {
         }
     );
     println!(
-        "  Receiver priority: {}",
+        "  Receiver priority: {} | Timer: {}",
         if init_stats.priority_elevated {
             "THREAD_PRIORITY_TIME_CRITICAL"
         } else {
-            "default (elevation unavailable)"
-        }
-    );
-    println!(
-        "  Timer resolution : {}",
-        if init_stats.timer_period_set {
-            "1 ms (timeBeginPeriod)"
-        } else {
             "default"
-        }
+        },
+        if init_stats.timer_period_set { "1 ms" } else { "default" }
     );
-    println!("  Key mode         : M0/M1 fixed test key (AAECAwQFBgcICQoLDA0ODw==)");
+    if opts.dev_test_key {
+        println!("  Auth mode        : Paired keys + DEV TEST KEY (--dev-test-key)");
+    } else {
+        println!("  Auth mode        : Strict paired HKDF-SHA256 keys only");
+    }
     #[cfg(debug_assertions)]
     {
-        println!("  Build profile    : DEBUG (printing decoded packets off hot path)");
+        println!("  Build profile    : DEBUG");
         if opts.fault.is_enabled() {
             println!(
                 "  Fault injection  : drop={}% dup={}% reorder={}%",
@@ -210,15 +347,101 @@ fn main() {
     #[cfg(not(debug_assertions))]
     {
         let _ = opts.quiet_echo;
-        println!("  Build profile    : RELEASE (packet printing & fault injection compiled out)");
+        println!("  Build profile    : RELEASE");
     }
-    println!("Press Ctrl+C to exit (held keys/mouse buttons auto-release).\n");
+    println!();
+
+    print_paired_devices(&store);
+    if store.count() == 0 || opts.show_qr_on_start {
+        print_pairing_qr(&store, opts.advertise_ip, ctrl.local_tcp_addr().port(), &opts.pc_name);
+    }
+    println!("Commands: `pair` | `list` | `revoke <num|id>` | `stats` | `quit` (or Ctrl+C)\n");
+
+    // Off-hot-path interactive CLI command reader thread
+    let cmd_stop = Arc::clone(&stop);
+    let cmd_store = Arc::clone(&store);
+    let cmd_stats = Arc::clone(rx.stats());
+    let cmd_adv_ip = opts.advertise_ip;
+    let cmd_tcp_port = ctrl.local_tcp_addr().port();
+    let cmd_pc_name = opts.pc_name.clone();
+    thread::Builder::new()
+        .name("mobilepad-cli".to_string())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut line = String::new();
+            let mut locked = stdin.lock();
+            while !cmd_stop.load(Ordering::Acquire) {
+                print!("mobilepad> ");
+                let _ = io::stdout().flush();
+                line.clear();
+                match locked.read_line(&mut line) {
+                    Ok(0) => break, // EOF
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let cmd = parts.next().unwrap_or("");
+                        let arg = parts.next().unwrap_or("").trim();
+                        match cmd {
+                            "list" | "ls" => print_paired_devices(&cmd_store),
+                            "pair" | "qr" => {
+                                let ip = if !arg.is_empty() {
+                                    arg.parse::<IpAddr>().unwrap_or(cmd_adv_ip)
+                                } else {
+                                    cmd_adv_ip
+                                };
+                                print_pairing_qr(&cmd_store, ip, cmd_tcp_port, &cmd_pc_name);
+                            }
+                            "revoke" => match cmd_store.revoke(arg) {
+                                Ok(removed) => {
+                                    println!(
+                                        "[REVOKE] Revoked '{}' (id: {}). Key removed immediately from receiver.",
+                                        removed.device_name, removed.device_id
+                                    );
+                                    print_paired_devices(&cmd_store);
+                                }
+                                Err(e) => println!("[REVOKE] {e}"),
+                            },
+                            "stats" => {
+                                let s = cmd_stats.snapshot();
+                                println!(
+                                    "[STATS] input={} injected={} echo={} stale={} invalid={} failsafe={} buttons=0x{:016x}",
+                                    s.input_packets,
+                                    s.injected_events,
+                                    s.echo_replies,
+                                    s.stale_packets,
+                                    s.invalid_packets,
+                                    s.failsafe_resets,
+                                    s.last_buttons,
+                                );
+                            }
+                            "help" | "?" => {
+                                println!("Commands:");
+                                println!("  pair [ip]           Show a fresh pairing QR code (optional IP override)");
+                                println!("  list                Show all paired devices");
+                                println!("  revoke <num|id>     Revoke a paired device immediately");
+                                println!("  stats               Show live receiver packet counters");
+                                println!("  quit                Exit cleanly");
+                            }
+                            "quit" | "exit" => {
+                                cmd_stop.store(true, Ordering::Release);
+                                break;
+                            }
+                            other => {
+                                println!("Unknown command '{other}' (type `help`)");
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok();
 
     #[cfg(debug_assertions)]
     let debug_consumer = rx.take_debug_consumer();
-
-    let mut last_summary = Instant::now();
-    let stats = rx.stats().clone();
 
     while !stop.load(Ordering::Acquire) {
         #[cfg(debug_assertions)]
@@ -231,18 +454,14 @@ fn main() {
                         continue;
                     }
                     println!(
-                        "[RX {:>21}] type={:?} seq={:<5} ts_us={:<10} buttons=0x{:016x} m=({},{}) wh={} g=({},{},{})",
+                        "[RX {:>21}] type={:?} seq={:<5} buttons=0x{:016x} m=({},{}) wh={}",
                         ev.src,
                         ev.packet.packet_type,
                         ev.packet.seq,
-                        ev.packet.ts_us,
                         ev.packet.buttons,
                         ev.packet.mouse_x,
                         ev.packet.mouse_y,
                         ev.packet.wheel,
-                        ev.packet.gyro_x,
-                        ev.packet.gyro_y,
-                        ev.packet.gyro_z,
                     );
                     printed += 1;
                     if printed >= 64 {
@@ -251,41 +470,11 @@ fn main() {
                 }
             }
         }
-
-        if last_summary.elapsed() >= Duration::from_secs(5) {
-            let s = stats.snapshot();
-            #[cfg(debug_assertions)]
-            println!(
-                "[STATS] input={} injected={} echo={} stale={} invalid={} failsafe={} fault(drop={} dup={} reord={}) buttons=0x{:016x}",
-                s.input_packets,
-                s.injected_events,
-                s.echo_replies,
-                s.stale_packets,
-                s.invalid_packets,
-                s.failsafe_resets,
-                s.fault_dropped,
-                s.fault_duplicated,
-                s.fault_reordered,
-                s.last_buttons,
-            );
-            #[cfg(not(debug_assertions))]
-            println!(
-                "[STATS] input={} injected={} echo={} stale={} invalid={} failsafe={} buttons=0x{:016x}",
-                s.input_packets,
-                s.injected_events,
-                s.echo_replies,
-                s.stale_packets,
-                s.invalid_packets,
-                s.failsafe_resets,
-                s.last_buttons,
-            );
-            last_summary = Instant::now();
-        }
-
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(10));
     }
 
     println!("\nShutting down...");
+    ctrl.shutdown();
     rx.stop_and_join();
     println!("Stopped cleanly.");
 }
