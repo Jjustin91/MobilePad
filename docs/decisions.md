@@ -125,6 +125,19 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** Because a single quantized `±1 cdeg` (`0.01°`) increment over a 2.5 ms (400 Hz) packet has an instantaneous rate of `4.0 deg/s`, `GyroProcessor` tracks a 25 ms activity/bias estimator across all packets (including `0`-delta packets) to gate the radial deadzone (`1.2 deg/s` default), then scales the raw un-smoothed angle delta when `gyro_smoothing == 0.0`.
 - **Why:** Guarantees zero drift accumulation when stationary at 400 Hz while adding zero smoothing lag during active aiming.
 
+---
+
+## M5 Decisions
+
+### 26. Virtual Xbox 360 backend via `vigem-client` with lazy/on-demand plug-in and lock-free mode switching
+- **Decision:** Added `vigem-client` (pure Rust, approved in `SPEC.md` §2) in `pc/crates/receiver` and wrapped it in `ModeSwitchingInjector` (`HybridInjector`) alongside `WindowsSendInputInjector`. Starting in `--mode mouse_keyboard` (default) does NOT require ViGEmBus or attach an unused virtual controller; starting with `--mode gamepad` or running `mode gamepad` at the CLI attaches a virtual wired Xbox 360 controller off the hot path and transfers ownership to the `TIME_CRITICAL` receiver via a single lock-free `AtomicPtr` (`GamepadHandoff`), performing zero allocations, zero deallocations, and zero locks on the receiver thread. Switching modes releases held inputs on the previous backend immediately; missing ViGEmBus fails cleanly with `https://github.com/nefarius/ViGEmBus/releases`.
+- **Why:** Keeps Mouse/Keyboard users unaffected by missing ViGEmBus or phantom controllers while giving Gamepad users instant zero-alloc `DeviceIoControl` updates and seamless runtime `mode mk` / `mode gamepad` switching.
+
+### 27. Unconditional failsafe release for analog-stick-only and trigger-only gamepad states
+- **Decision:** Updated `receiver_loop` failsafe, session-switch, key-revocation, and shutdown paths to invoke `injector.release_buttons(held)` unconditionally even when `held == 0`, so `ViGEmGamepad::reset_neutral()` always centers deflected analog sticks (`lx/ly/rx/ry`) and zeroes triggers (`lt/rt`) when no digital buttons were held.
+- **Why:** Satisfies `SPEC.md` §5 ("If no packet is received for 500 ms, release all held buttons/keys and zero sticks") while `WindowsSendInputInjector` still skips `SendInput` when `held == 0`.
+
+
 
 
 

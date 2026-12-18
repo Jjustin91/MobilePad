@@ -7,6 +7,7 @@
 //! - Echo replies (`0x2` -> `0x3`) are sent immediately on the receiver thread.
 //! - Dedicated OS thread raised to `THREAD_PRIORITY_TIME_CRITICAL` with `timeBeginPeriod(1)`.
 
+pub mod gamepad;
 pub mod inject;
 pub mod keyring;
 
@@ -21,9 +22,17 @@ use protocol::{
     encode_into, parse, Packet, PacketType, SessionKey, SessionState, PACKET_SIZE,
 };
 
-pub use inject::{InjectionSettings, InputInjector, NoopInjector};
+pub use gamepad::{
+    apply_radial_deadzone, delta_to_gamepad_report, map_buttons_to_xinput, GamepadHandoff,
+    GamepadReport, GamepadSink, ViGEmError, VIGEMBUS_DOWNLOAD_URL,
+};
 #[cfg(windows)]
-pub use inject::WindowsSendInputInjector;
+pub use gamepad::ViGEmGamepad;
+pub use inject::{
+    InjectionMode, InjectionSettings, InputInjector, ModeSwitchingInjector, NoopInjector,
+};
+#[cfg(windows)]
+pub use inject::{HybridInjector, WindowsSendInputInjector};
 pub use keyring::{AuthorizedKeyEntry, KeyRing, MAX_AUTHORIZED_KEYS};
 
 #[cfg(debug_assertions)]
@@ -493,10 +502,10 @@ fn process_input_packet<I: InputInjector>(
     #[cfg(debug_assertions)] debug_tx: &debug_ring::DebugRingProducer,
 ) {
     // Switching to a different paired device OR a fresh authenticated reconnect epoch
-    // resets session tracking and releases prior held inputs cleanly.
+    // resets session tracking and releases prior held buttons/keys AND analog sticks cleanly.
     if *active_session_key != Some((key_id, key_epoch)) {
         let held = session.on_failsafe_timeout();
-        if held != 0 {
+        if *session_active || held != 0 {
             let emitted = injector.release_buttons(held);
             if emitted > 0 {
                 stats
@@ -549,13 +558,12 @@ fn maybe_trigger_failsafe<I: InputInjector>(
 ) {
     if *session_active && last_input_at.elapsed() >= FAILSAFE_TIMEOUT {
         let held = session.on_failsafe_timeout();
-        if held != 0 {
-            let emitted = injector.release_buttons(held);
-            if emitted > 0 {
-                stats
-                    .injected_events
-                    .fetch_add(emitted as u64, Ordering::Relaxed);
-            }
+        // Always invoke release_buttons even when `held == 0` so analog sticks/triggers zero cleanly.
+        let emitted = injector.release_buttons(held);
+        if emitted > 0 {
+            stats
+                .injected_events
+                .fetch_add(emitted as u64, Ordering::Relaxed);
         }
         *session_active = false;
         stats.last_buttons.store(0, Ordering::Relaxed);
@@ -618,13 +626,12 @@ fn refresh_local_keys<I: InputInjector>(
             .any(|e| e.slot_id == active_id && e.epoch == active_epoch);
         if !still_same_session {
             let held = session.on_failsafe_timeout();
-            if held != 0 {
-                let emitted = injector.release_buttons(held);
-                if emitted > 0 {
-                    stats
-                        .injected_events
-                        .fetch_add(emitted as u64, Ordering::Relaxed);
-                }
+            // Always release even if `held == 0` so deflected analog sticks/triggers zero immediately.
+            let emitted = injector.release_buttons(held);
+            if emitted > 0 {
+                stats
+                    .injected_events
+                    .fetch_add(emitted as u64, Ordering::Relaxed);
             }
             session.reset();
             *active_session_key = None;
@@ -954,12 +961,10 @@ fn receiver_loop<I: InputInjector>(
         }
     }
 
-    // Clean shutdown failsafe: never leave a key or mouse button held when exiting.
+    // Clean shutdown failsafe: never leave a key, mouse button, or gamepad stick/trigger stuck on exit.
     let held_on_exit = session.on_failsafe_timeout();
-    if held_on_exit != 0 {
-        let _ = injector.release_buttons(held_on_exit);
-        stats.last_buttons.store(0, Ordering::Relaxed);
-    }
+    let _ = injector.release_buttons(held_on_exit);
+    stats.last_buttons.store(0, Ordering::Relaxed);
 }
 
 /// Install a Windows Ctrl+C console handler that sets `stop` to `true`.
@@ -1490,6 +1495,112 @@ mod tests {
         assert_eq!(mock_state.held_buttons.load(Ordering::Relaxed), 0);
         assert_eq!(mock_state.total_dx.load(Ordering::Relaxed), 40);
         assert!(rx.stats().snapshot().invalid_packets >= 2);
+
+        rx.stop_and_join();
+    }
+
+    /// M5 Acceptance Test: Gamepad mode maps analog sticks, triggers, D-Pad, and buttons over UDP,
+    /// and 500 ms failsafe zeros deflected analog sticks even when no buttons are held.
+    #[test]
+    fn m5_gamepad_packet_injection_and_stick_only_failsafe_neutral_reset() {
+        use std::sync::atomic::AtomicU8;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct PadRecorder {
+            last_report: GamepadReport,
+            updates: u32,
+            resets: u32,
+        }
+        struct RecordingPad(Arc<Mutex<PadRecorder>>);
+        impl GamepadSink for RecordingPad {
+            fn update_from_delta(&mut self, delta: &InputDelta) -> u32 {
+                let mut g = self.0.lock().unwrap();
+                g.last_report = delta_to_gamepad_report(delta, 0.0);
+                g.updates += 1;
+                1
+            }
+            fn reset_neutral(&mut self) -> u32 {
+                let mut g = self.0.lock().unwrap();
+                g.last_report = GamepadReport::default();
+                g.resets += 1;
+                1
+            }
+        }
+
+        let key = SessionKey::m0_test_key();
+        let pad_rec = Arc::new(Mutex::new(PadRecorder::default()));
+        let mode = Arc::new(AtomicU8::new(InjectionMode::Gamepad as u8));
+        let handoff = Arc::new(GamepadHandoff::<RecordingPad>::new());
+
+        let injector = ModeSwitchingInjector::new(
+            NoopInjector,
+            Arc::clone(&mode),
+            Arc::clone(&handoff),
+            Some(RecordingPad(Arc::clone(&pad_rec))),
+        );
+
+        let rx = UdpReceiver::start_with_injector(
+            ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key),
+            injector,
+        )
+        .unwrap();
+        let addr = rx.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        // 1. Send full gamepad state: A + DPadUp + sticks + triggers
+        let pkt1 = Packet {
+            seq: 1,
+            buttons: (1u64 << buttons::GAMEPAD_A) | (1u64 << buttons::GAMEPAD_DPAD_UP),
+            lx: -20000,
+            ly: 32767,
+            rx: 15000,
+            ry: -32768,
+            lt: 128,
+            rt: 255,
+            ..Packet::default()
+        };
+        client.send_to(&encode(&pkt1, &key), addr).unwrap();
+        sync_barrier(&client, addr, &key, 1);
+
+        {
+            let g = pad_rec.lock().unwrap();
+            assert_eq!(g.updates, 1);
+            assert_eq!(
+                g.last_report.buttons,
+                gamepad::XBOX_A | gamepad::XBOX_DPAD_UP
+            );
+            assert_eq!(g.last_report.thumb_lx, -20000);
+            assert_eq!(g.last_report.thumb_ly, 32767);
+            assert_eq!(g.last_report.thumb_rx, 15000);
+            assert_eq!(g.last_report.thumb_ry, -32768);
+            assert_eq!(g.last_report.left_trigger, 128);
+            assert_eq!(g.last_report.right_trigger, 255);
+        }
+
+        // 2. Deflect left stick ONLY (buttons == 0), then let 500 ms failsafe fire
+        let pkt2 = Packet {
+            seq: 2,
+            buttons: 0,
+            lx: 32767,
+            ly: 0,
+            ..Packet::default()
+        };
+        client.send_to(&encode(&pkt2, &key), addr).unwrap();
+        sync_barrier(&client, addr, &key, 2);
+        assert_eq!(pad_rec.lock().unwrap().last_report.thumb_lx, 32767);
+
+        thread::sleep(Duration::from_millis(650));
+        sync_barrier(&client, addr, &key, 3);
+
+        {
+            let g = pad_rec.lock().unwrap();
+            assert!(g.resets >= 1, "expected stick-only failsafe neutral reset");
+            assert_eq!(g.last_report, GamepadReport::default());
+        }
 
         rx.stop_and_join();
     }

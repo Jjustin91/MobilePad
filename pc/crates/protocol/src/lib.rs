@@ -298,7 +298,7 @@ pub const fn wrapping_delta_i16(current: i16, last: i16) -> i16 {
     current.wrapping_sub(last)
 }
 
-/// Motion deltas extracted from a fresh input packet.
+/// Motion deltas and full-state gamepad values extracted from a fresh input packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputDelta {
     /// Elapsed sender microseconds since the previous accepted input packet (0 on first packet).
@@ -312,6 +312,14 @@ pub struct InputDelta {
     pub gyro_enabled: bool,
     pub buttons_pressed: u64,
     pub buttons_released: u64,
+    /// Authoritative full button bitmask from the packet (used by full-state gamepad injection).
+    pub buttons: u64,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+    pub lt: u8,
+    pub rt: u8,
 }
 
 /// Lock-free / allocation-free session tracker for wrapping `seq` and cumulative counters.
@@ -395,6 +403,13 @@ impl SessionState {
                 gyro_enabled,
                 buttons_pressed: pkt.buttons,
                 buttons_released: 0,
+                buttons: pkt.buttons,
+                lx: pkt.lx,
+                ly: pkt.ly,
+                rx: pkt.rx,
+                ry: pkt.ry,
+                lt: pkt.lt,
+                rt: pkt.rt,
             }
         } else {
             let changed = pkt.buttons ^ self.last_buttons;
@@ -409,6 +424,13 @@ impl SessionState {
                 gyro_enabled,
                 buttons_pressed: changed & pkt.buttons,
                 buttons_released: changed & self.last_buttons,
+                buttons: pkt.buttons,
+                lx: pkt.lx,
+                ly: pkt.ly,
+                rx: pkt.rx,
+                ry: pkt.ry,
+                lt: pkt.lt,
+                rt: pkt.rt,
             }
         };
 
@@ -891,5 +913,51 @@ mod tests {
         ];
         assert_eq!(encode(&v4, &key), expected_v4);
         assert_eq!(parse(&expected_v4, &key), Ok(v4));
+    }
+
+    #[test]
+    fn session_state_forwards_full_gamepad_state() {
+        let mut session = SessionState::new();
+        let mask0 = (1u64 << buttons::GAMEPAD_A) | (1u64 << buttons::GAMEPAD_DPAD_UP);
+        let p0 = Packet {
+            seq: 1,
+            buttons: mask0,
+            lx: -16384,
+            ly: 32767,
+            rx: 8000,
+            ry: -32768,
+            lt: 120,
+            rt: 255,
+            ..Packet::default()
+        };
+        let d0 = session.apply_input(&p0).expect("first packet");
+        assert_eq!(d0.buttons, mask0);
+        assert_eq!(d0.lx, -16384);
+        assert_eq!(d0.ly, 32767);
+        assert_eq!(d0.rx, 8000);
+        assert_eq!(d0.ry, -32768);
+        assert_eq!(d0.lt, 120);
+        assert_eq!(d0.rt, 255);
+
+        let mask1 = 1u64 << buttons::GAMEPAD_Y;
+        let p1 = Packet {
+            seq: 2,
+            buttons: mask1,
+            lx: 0,
+            ly: 0,
+            rx: 100,
+            ry: -200,
+            lt: 0,
+            rt: 64,
+            ..Packet::default()
+        };
+        let d1 = session.apply_input(&p1).expect("second packet");
+        assert_eq!(d1.buttons, mask1);
+        assert_eq!(d1.lx, 0);
+        assert_eq!(d1.ly, 0);
+        assert_eq!(d1.rx, 100);
+        assert_eq!(d1.ry, -200);
+        assert_eq!(d1.lt, 0);
+        assert_eq!(d1.rt, 64);
     }
 }

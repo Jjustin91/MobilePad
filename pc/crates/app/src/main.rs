@@ -1,13 +1,14 @@
-//! MobilePad PC Companion CLI (Milestone M3)
+//! MobilePad PC Companion CLI (Milestone M5)
 //!
 //! - UDP receiver on dedicated `TIME_CRITICAL` thread (port 47801) backed by lock-free `KeyRing`
+//! - Mouse/Keyboard (`SendInput`) + Virtual Xbox 360 Gamepad (`ViGEmBus`) with lock-free mode switching
 //! - Async TCP pairing & reconnect server (port 47800) + mDNS `_mobilepad._tcp.local.`
 //! - Terminal QR code pairing + visible paired-devices list with instant `revoke`
 
 use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -19,7 +20,12 @@ use control::{
 use protocol::{SessionKey, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 #[cfg(debug_assertions)]
 use receiver::FaultInjectionConfig;
-use receiver::{install_ctrl_c_handler, InjectionSettings, KeyRing, ReceiverConfig, UdpReceiver};
+#[cfg(windows)]
+use receiver::{GamepadHandoff, HybridInjector, ViGEmGamepad, WindowsSendInputInjector};
+use receiver::{
+    install_ctrl_c_handler, InjectionMode, InjectionSettings, KeyRing, NoopInjector,
+    ReceiverConfig, UdpReceiver,
+};
 
 struct CliOptions {
     bind_ip: IpAddr,
@@ -29,6 +35,7 @@ struct CliOptions {
     pc_name: String,
     data_dir: PathBuf,
     inject: bool,
+    mode: InjectionMode,
     settings: InjectionSettings,
     enable_mdns: bool,
     dev_test_key: bool,
@@ -56,6 +63,7 @@ fn parse_args() -> Result<CliOptions, String> {
     let mut pc_name = detect_pc_name();
     let mut data_dir = default_data_dir();
     let mut inject = true;
+    let mut mode = InjectionMode::MouseKeyboard;
     let mut settings = InjectionSettings::default();
     let mut enable_mdns = true;
     let mut dev_test_key = false;
@@ -161,6 +169,22 @@ fn parse_args() -> Result<CliOptions, String> {
                 }
                 settings.gyro_smoothing = v;
             }
+            "--mode" | "-m" => {
+                let val = args.next().ok_or("Missing value for --mode")?;
+                mode = InjectionMode::parse_str(&val).ok_or_else(|| {
+                    format!("Invalid --mode '{val}' (expected `mouse_keyboard`/`mk` or `gamepad`)")
+                })?;
+            }
+            "--stick-deadzone" => {
+                let val = args.next().ok_or("Missing value for --stick-deadzone")?;
+                let v = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --stick-deadzone: {val}"))?;
+                if !v.is_finite() || !(0.0..=0.5).contains(&v) {
+                    return Err(format!("--stick-deadzone must be in 0.0..=0.5, got {v}"));
+                }
+                settings.stick_deadzone = v;
+            }
             "--no-inject" => inject = false,
             "--no-mdns" => enable_mdns = false,
             "--pair" => show_qr_on_start = true,
@@ -182,8 +206,9 @@ fn parse_args() -> Result<CliOptions, String> {
                 fault.reorder_pct = parse_pct("--reorder-pct", &val)?;
             }
             "--help" | "-h" => {
-                println!("MobilePad PC Companion (M4)");
+                println!("MobilePad PC Companion (M5)");
                 println!("Usage: mobilepad-pc [OPTIONS]");
+                println!("  -m, --mode <MODE>          Injection mode: `mk`/`mouse_keyboard` (default) or `gamepad`");
                 println!("  -p, --port <PORT>          UDP input port (default: {DEFAULT_UDP_PORT})");
                 println!("      --tcp-port <PORT>      TCP pairing port (default: {DEFAULT_TCP_PORT})");
                 println!("  -b, --bind <IP:PORT>       Explicit UDP bind address");
@@ -196,9 +221,10 @@ fn parse_args() -> Result<CliOptions, String> {
                 println!("      --gyro-sens-y <FLOAT>  Gyro Y sensitivity in counts/deg");
                 println!("      --gyro-deadzone <DPS>  Gyro stillness deadzone in deg/s (default: 1.2)");
                 println!("      --gyro-smoothing <0..0.95> Gyro low-pass smoothing (default: 0.0 = off)");
+                println!("      --stick-deadzone <0..0.5>  PC radial stick deadzone in gamepad mode (default: 0.0)");
                 println!("      --pair                 Always display a fresh pairing QR on startup");
                 println!("      --no-mdns              Disable mDNS advertisement");
-                println!("      --no-inject            Receive & verify without calling SendInput");
+                println!("      --no-inject            Receive & verify without injecting input");
                 println!("      --dev-test-key         Also accept M0/M1 fixed test key (dev only)");
                 println!("      --quiet-echo           Suppress echo packet logs in debug builds");
                 #[cfg(debug_assertions)]
@@ -227,6 +253,7 @@ fn parse_args() -> Result<CliOptions, String> {
         pc_name,
         data_dir,
         inject,
+        mode,
         settings,
         enable_mdns,
         dev_test_key,
@@ -284,6 +311,13 @@ fn main() {
         }
     };
 
+    let active_mode = Arc::new(AtomicU8::new(opts.mode as u8));
+    #[cfg(windows)]
+    let gamepad_handoff = Arc::new(GamepadHandoff::<ViGEmGamepad>::new());
+
+    #[cfg(windows)]
+    let mut xbox_user_index: Option<u32> = None;
+
     let udp_bind = SocketAddr::new(opts.bind_ip, opts.udp_port);
     let mut rx_cfg = ReceiverConfig::with_key_ring(udp_bind, Arc::clone(&key_ring));
     rx_cfg.inject = opts.inject;
@@ -293,8 +327,49 @@ fn main() {
         rx_cfg.fault = opts.fault;
     }
 
+    let rx_result = if !opts.inject {
+        UdpReceiver::start_with_injector(rx_cfg, NoopInjector)
+    } else {
+        #[cfg(windows)]
+        {
+            let initial_pad = if opts.mode == InjectionMode::Gamepad {
+                match ViGEmGamepad::connect(opts.settings.stick_deadzone) {
+                    Ok(mut pad) => {
+                        xbox_user_index = pad.user_index();
+                        Some(pad)
+                    }
+                    Err(e) => {
+                        eprintln!("\n[ERROR] {e}");
+                        eprintln!(
+                            "Tip: Run without `--mode gamepad` (or with `--mode mk`) to use Mouse/Keyboard mode without ViGEmBus.\n"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let injector = HybridInjector::new(
+                WindowsSendInputInjector::new(opts.settings),
+                Arc::clone(&active_mode),
+                Arc::clone(&gamepad_handoff),
+                initial_pad,
+            );
+            UdpReceiver::start_with_injector(rx_cfg, injector)
+        }
+        #[cfg(not(windows))]
+        {
+            if opts.mode == InjectionMode::Gamepad {
+                eprintln!("\n[ERROR] {}", receiver::ViGEmError::UnsupportedPlatform);
+                std::process::exit(1);
+            }
+            UdpReceiver::start_with_injector(rx_cfg, NoopInjector)
+        }
+    };
+
     #[cfg(debug_assertions)]
-    let mut rx = match UdpReceiver::start(rx_cfg) {
+    let mut rx = match rx_result {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Failed to bind UDP {udp_bind}: {e}");
@@ -303,7 +378,7 @@ fn main() {
     };
 
     #[cfg(not(debug_assertions))]
-    let rx = match UdpReceiver::start(rx_cfg) {
+    let rx = match rx_result {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Failed to bind UDP {udp_bind}: {e}");
@@ -354,7 +429,7 @@ fn main() {
     thread::sleep(Duration::from_millis(20));
     let init_stats = rx.stats().snapshot();
 
-    println!("MobilePad PC Companion (M4)");
+    println!("MobilePad PC Companion (M5)");
     println!("  PC Name          : {}", opts.pc_name);
     println!("  UDP Input        : {}", rx.local_addr());
     println!("  TCP Pairing      : {}", ctrl.local_tcp_addr());
@@ -368,15 +443,43 @@ fn main() {
         }
     );
     println!(
+        "  Active mode      : {}",
+        match opts.mode {
+            InjectionMode::MouseKeyboard => "Mouse/Keyboard (SendInput)".to_string(),
+            InjectionMode::Gamepad => {
+                #[cfg(windows)]
+                {
+                    if let Some(idx) = xbox_user_index {
+                        format!(
+                            "Gamepad (ViGEmBus Xbox 360, XInput slot #{}, stick_dz={:.2})",
+                            idx + 1,
+                            opts.settings.stick_deadzone
+                        )
+                    } else {
+                        format!(
+                            "Gamepad (ViGEmBus Xbox 360 connected, stick_dz={:.2})",
+                            opts.settings.stick_deadzone
+                        )
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    "Gamepad (unsupported platform)".to_string()
+                }
+            }
+        }
+    );
+    println!(
         "  Input injection  : {}",
         if opts.inject {
             format!(
-                "SendInput ENABLED (mouse={:.2}, gyro=({:.1},{:.1}) dz={:.1}°/s smooth={:.2})",
+                "ENABLED (mouse={:.2}, gyro=({:.1},{:.1}) dz={:.1}°/s smooth={:.2}, stick_dz={:.2})",
                 opts.settings.mouse_sensitivity,
                 opts.settings.gyro_sensitivity_x,
                 opts.settings.gyro_sensitivity_y,
                 opts.settings.gyro_deadzone_dps,
-                opts.settings.gyro_smoothing
+                opts.settings.gyro_smoothing,
+                opts.settings.stick_deadzone
             )
         } else {
             "DISABLED (--no-inject)".to_string()
@@ -417,12 +520,17 @@ fn main() {
     if store.count() == 0 || opts.show_qr_on_start {
         print_pairing_qr(&store, opts.advertise_ip, ctrl.local_tcp_addr().port(), &opts.pc_name);
     }
-    println!("Commands: `pair` | `list` | `revoke <num|id>` | `stats` | `quit` (or Ctrl+C)\n");
+    println!("Commands: `mode <mk|gamepad>` | `pair` | `list` | `revoke <num|id>` | `stats` | `quit` (or Ctrl+C)\n");
 
     // Off-hot-path interactive CLI command reader thread
     let cmd_stop = Arc::clone(&stop);
     let cmd_store = Arc::clone(&store);
     let cmd_stats = Arc::clone(rx.stats());
+    let cmd_mode = Arc::clone(&active_mode);
+    #[cfg(windows)]
+    let cmd_handoff = Arc::clone(&gamepad_handoff);
+    let cmd_inject = opts.inject;
+    let cmd_stick_dz = opts.settings.stick_deadzone;
     let cmd_adv_ip = opts.advertise_ip;
     let cmd_tcp_port = ctrl.local_tcp_addr().port();
     let cmd_pc_name = opts.pc_name.clone();
@@ -447,6 +555,75 @@ fn main() {
                         let cmd = parts.next().unwrap_or("");
                         let arg = parts.next().unwrap_or("").trim();
                         match cmd {
+                            "mode" => {
+                                if arg.is_empty() {
+                                    let cur = InjectionMode::from_u8(cmd_mode.load(Ordering::Acquire));
+                                    #[cfg(windows)]
+                                    let pad_attached = cmd_handoff.is_installed();
+                                    #[cfg(not(windows))]
+                                    let pad_attached = false;
+                                    println!(
+                                        "[MODE] Active mode: {} (ViGEm Xbox 360 attached: {})",
+                                        cur.as_str(),
+                                        if pad_attached { "yes" } else { "no" }
+                                    );
+                                } else {
+                                    match InjectionMode::parse_str(arg) {
+                                        Some(InjectionMode::MouseKeyboard) => {
+                                            cmd_mode.store(
+                                                InjectionMode::MouseKeyboard as u8,
+                                                Ordering::Release,
+                                            );
+                                            println!("[MODE] Switched to Mouse/Keyboard mode (SendInput).");
+                                        }
+                                        Some(InjectionMode::Gamepad) => {
+                                            if !cmd_inject {
+                                                println!("[MODE] Input injection is disabled (--no-inject).");
+                                                continue;
+                                            }
+                                            #[cfg(windows)]
+                                            {
+                                                if !cmd_handoff.is_installed() {
+                                                    match ViGEmGamepad::connect(cmd_stick_dz) {
+                                                        Ok(pad) => {
+                                                            if cmd_handoff.install(pad).is_ok() {
+                                                                cmd_mode.store(
+                                                                    InjectionMode::Gamepad as u8,
+                                                                    Ordering::Release,
+                                                                );
+                                                                println!(
+                                                                    "[MODE] Virtual Xbox 360 controller connected via ViGEmBus. Switched to Gamepad mode."
+                                                                );
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            println!("[ERROR] {e}");
+                                                        }
+                                                    }
+                                                } else {
+                                                    cmd_mode.store(
+                                                        InjectionMode::Gamepad as u8,
+                                                        Ordering::Release,
+                                                    );
+                                                    println!(
+                                                        "[MODE] Switched to Gamepad mode (ViGEmBus Xbox 360)."
+                                                    );
+                                                }
+                                            }
+                                            #[cfg(not(windows))]
+                                            {
+                                                let _ = cmd_stick_dz;
+                                                println!("[ERROR] {}", receiver::ViGEmError::UnsupportedPlatform);
+                                            }
+                                        }
+                                        None => {
+                                            println!(
+                                                "[MODE] Unknown mode '{arg}'. Use `mode mk` or `mode gamepad`."
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             "list" | "ls" => print_paired_devices(&cmd_store),
                             "pair" | "qr" => {
                                 let ip = if !arg.is_empty() {
@@ -468,8 +645,11 @@ fn main() {
                             },
                             "stats" => {
                                 let s = cmd_stats.snapshot();
+                                let cur_mode =
+                                    InjectionMode::from_u8(cmd_mode.load(Ordering::Acquire));
                                 println!(
-                                    "[STATS] input={} injected={} echo={} stale={} invalid={} failsafe={} buttons=0x{:016x}",
+                                    "[STATS] mode={} input={} injected={} echo={} stale={} invalid={} failsafe={} buttons=0x{:016x}",
+                                    cur_mode.as_str(),
                                     s.input_packets,
                                     s.injected_events,
                                     s.echo_replies,
@@ -481,6 +661,7 @@ fn main() {
                             }
                             "help" | "?" => {
                                 println!("Commands:");
+                                println!("  mode [mk|gamepad]   Show or switch active injection mode");
                                 println!("  pair [ip]           Show a fresh pairing QR code (optional IP override)");
                                 println!("  list                Show all paired devices");
                                 println!("  revoke <num|id>     Revoke a paired device immediately");
@@ -515,16 +696,33 @@ fn main() {
                     {
                         continue;
                     }
-                    println!(
-                        "[RX {:>21}] type={:?} seq={:<5} buttons=0x{:016x} m=({},{}) wh={}",
-                        ev.src,
-                        ev.packet.packet_type,
-                        ev.packet.seq,
-                        ev.packet.buttons,
-                        ev.packet.mouse_x,
-                        ev.packet.mouse_y,
-                        ev.packet.wheel,
-                    );
+                    let p = ev.packet;
+                    if p.lx != 0 || p.ly != 0 || p.rx != 0 || p.ry != 0 || p.lt != 0 || p.rt != 0 {
+                        println!(
+                            "[RX {:>21}] type={:?} seq={:<5} buttons=0x{:016x} ls=({},{}) rs=({},{}) tr=({},{})",
+                            ev.src,
+                            p.packet_type,
+                            p.seq,
+                            p.buttons,
+                            p.lx,
+                            p.ly,
+                            p.rx,
+                            p.ry,
+                            p.lt,
+                            p.rt,
+                        );
+                    } else {
+                        println!(
+                            "[RX {:>21}] type={:?} seq={:<5} buttons=0x{:016x} m=({},{}) wh={}",
+                            ev.src,
+                            p.packet_type,
+                            p.seq,
+                            p.buttons,
+                            p.mouse_x,
+                            p.mouse_y,
+                            p.wheel,
+                        );
+                    }
                     printed += 1;
                     if printed >= 64 {
                         break;

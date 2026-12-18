@@ -7,7 +7,12 @@
 //!   batched `SendInput` call per packet using a fixed stack buffer (`[INPUT; 64]`)
 //!   with zero heap allocations, locks, or logging.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
 use protocol::{buttons, InputDelta};
+
+use crate::gamepad::{GamepadHandoff, GamepadSink};
 
 /// Standard Windows scroll wheel detent (`WHEEL_DELTA`).
 pub const WHEEL_DELTA: i32 = 120;
@@ -16,7 +21,43 @@ pub const WHEEL_DELTA: i32 = 120;
 /// 43 keyboard keys + 1 combined L/R/M+move + 2 X-buttons + 1 wheel = 47 <= 64.
 pub const MAX_BATCH_INPUTS: usize = 64;
 
-/// PC-side pointer & gyro tuning settings (SPEC sections 4 & 9).
+/// Active PC injection backend mode (SPEC section 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InjectionMode {
+    MouseKeyboard = 0,
+    Gamepad = 1,
+}
+
+impl InjectionMode {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => InjectionMode::Gamepad,
+            _ => InjectionMode::MouseKeyboard,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InjectionMode::MouseKeyboard => "mouse_keyboard",
+            InjectionMode::Gamepad => "gamepad",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mouse_keyboard" | "mouse-keyboard" | "mk" | "kb" | "mouse" => {
+                Some(InjectionMode::MouseKeyboard)
+            }
+            "gamepad" | "xbox" | "xbox360" | "pad" | "gp" => Some(InjectionMode::Gamepad),
+            _ => None,
+        }
+    }
+}
+
+/// PC-side pointer, gyro, and analog stick tuning settings (SPEC sections 4 & 9).
 #[derive(Debug, Clone, Copy)]
 pub struct InjectionSettings {
     pub mouse_sensitivity: f32,
@@ -28,6 +69,8 @@ pub struct InjectionSettings {
     pub gyro_deadzone_dps: f32,
     /// Optional low-pass smoothing factor in `0.0..=0.95` (`0.0` = off by default).
     pub gyro_smoothing: f32,
+    /// Optional PC-side radial deadzone for virtual gamepad sticks (`0.0..=0.5`, default `0.0`).
+    pub stick_deadzone: f32,
 }
 
 impl Default for InjectionSettings {
@@ -38,6 +81,7 @@ impl Default for InjectionSettings {
             gyro_sensitivity_y: 12.0,
             gyro_deadzone_dps: 1.2,
             gyro_smoothing: 0.0,
+            stick_deadzone: 0.0,
         }
     }
 }
@@ -474,6 +518,104 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{build_windows_inputs, WindowsSendInputInjector};
 
+/// Lock-free, zero-allocation hot-path mode switcher between Mouse/Keyboard (`SendInput`)
+/// and Virtual Xbox 360 Gamepad (`ViGEmBus`).
+///
+/// Switching modes releases held inputs on the previous backend immediately so neither
+/// keys/mouse buttons nor sticks/triggers can ever get stuck.
+pub struct ModeSwitchingInjector<M: InputInjector, G: GamepadSink> {
+    mk: M,
+    gamepad: Option<Box<G>>,
+    active_mode: Arc<AtomicU8>,
+    gamepad_handoff: Arc<GamepadHandoff<G>>,
+    last_mode: InjectionMode,
+    held_mk_buttons: u64,
+}
+
+impl<M: InputInjector, G: GamepadSink> ModeSwitchingInjector<M, G> {
+    pub fn new(
+        mk: M,
+        active_mode: Arc<AtomicU8>,
+        gamepad_handoff: Arc<GamepadHandoff<G>>,
+        initial_gamepad: Option<G>,
+    ) -> Self {
+        let last_mode = InjectionMode::from_u8(active_mode.load(Ordering::Acquire));
+        let gamepad = initial_gamepad.map(|pad| {
+            gamepad_handoff.mark_installed();
+            Box::new(pad)
+        });
+        Self {
+            mk,
+            gamepad,
+            active_mode,
+            gamepad_handoff,
+            last_mode,
+            held_mk_buttons: 0,
+        }
+    }
+
+    #[inline]
+    fn poll_pending_gamepad(&mut self) {
+        if let Some(pad) = self.gamepad_handoff.take_if_pending() {
+            self.gamepad = Some(pad);
+        }
+    }
+}
+
+impl<M: InputInjector, G: GamepadSink> InputInjector for ModeSwitchingInjector<M, G> {
+    #[inline]
+    fn inject_delta(&mut self, delta: &InputDelta) -> u32 {
+        self.poll_pending_gamepad();
+
+        let mode = InjectionMode::from_u8(self.active_mode.load(Ordering::Acquire));
+        let mut emitted = 0u32;
+
+        if mode != self.last_mode {
+            match self.last_mode {
+                InjectionMode::MouseKeyboard => {
+                    emitted = emitted.saturating_add(self.mk.release_buttons(self.held_mk_buttons));
+                    self.held_mk_buttons = 0;
+                }
+                InjectionMode::Gamepad => {
+                    if let Some(ref mut pad) = self.gamepad {
+                        emitted = emitted.saturating_add(pad.reset_neutral());
+                    }
+                }
+            }
+            self.last_mode = mode;
+        }
+
+        match mode {
+            InjectionMode::MouseKeyboard => {
+                self.held_mk_buttons =
+                    (self.held_mk_buttons | delta.buttons_pressed) & !delta.buttons_released;
+                emitted = emitted.saturating_add(self.mk.inject_delta(delta));
+            }
+            InjectionMode::Gamepad => {
+                if let Some(ref mut pad) = self.gamepad {
+                    emitted = emitted.saturating_add(pad.update_from_delta(delta));
+                }
+            }
+        }
+        emitted
+    }
+
+    #[inline]
+    fn release_buttons(&mut self, held_buttons: u64) -> u32 {
+        self.poll_pending_gamepad();
+        let mk_mask = held_buttons | self.held_mk_buttons;
+        self.held_mk_buttons = 0;
+        let mut emitted = self.mk.release_buttons(mk_mask);
+        if let Some(ref mut pad) = self.gamepad {
+            emitted = emitted.saturating_add(pad.reset_neutral());
+        }
+        emitted
+    }
+}
+
+#[cfg(windows)]
+pub type HybridInjector = ModeSwitchingInjector<WindowsSendInputInjector, crate::gamepad::ViGEmGamepad>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +781,122 @@ mod tests {
             assert_eq!(batch[4].Anonymous.mi.mouseData as i32, 240);
             assert_eq!(batch[4].Anonymous.mi.dwFlags, MOUSEEVENTF_WHEEL);
         }
+    }
+
+    #[test]
+    fn mode_switching_injector_releases_previous_mode_and_supports_runtime_handoff() {
+        use crate::gamepad::{delta_to_gamepad_report, GamepadReport, XBOX_A};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MockMkState {
+            held: u64,
+            dx: i32,
+            releases: u32,
+        }
+        struct MockMk(Arc<Mutex<MockMkState>>);
+        impl InputInjector for MockMk {
+            fn inject_delta(&mut self, delta: &InputDelta) -> u32 {
+                let mut s = self.0.lock().unwrap();
+                s.held = (s.held | delta.buttons_pressed) & !delta.buttons_released;
+                s.dx += delta.mouse_dx;
+                1
+            }
+            fn release_buttons(&mut self, held_buttons: u64) -> u32 {
+                let mut s = self.0.lock().unwrap();
+                s.held &= !held_buttons;
+                s.releases += 1;
+                held_buttons.count_ones()
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct MockPadState {
+            last_report: GamepadReport,
+            updates: u32,
+            resets: u32,
+        }
+        #[derive(Debug)]
+        struct MockPad(Arc<Mutex<MockPadState>>);
+        impl GamepadSink for MockPad {
+            fn update_from_delta(&mut self, delta: &InputDelta) -> u32 {
+                let mut s = self.0.lock().unwrap();
+                s.last_report = delta_to_gamepad_report(delta, 0.0);
+                s.updates += 1;
+                1
+            }
+            fn reset_neutral(&mut self) -> u32 {
+                let mut s = self.0.lock().unwrap();
+                s.last_report = GamepadReport::default();
+                s.resets += 1;
+                1
+            }
+        }
+
+        let mk_state = Arc::new(Mutex::new(MockMkState::default()));
+        let pad_state = Arc::new(Mutex::new(MockPadState::default()));
+        let mode = Arc::new(AtomicU8::new(InjectionMode::MouseKeyboard as u8));
+        let handoff = Arc::new(GamepadHandoff::<MockPad>::new());
+
+        let mut hybrid = ModeSwitchingInjector::new(
+            MockMk(Arc::clone(&mk_state)),
+            Arc::clone(&mode),
+            Arc::clone(&handoff),
+            None,
+        );
+
+        let w_bit = 1u64 << buttons::name_to_bit("KeyW").unwrap();
+        let a_bit = 1u64 << buttons::GAMEPAD_A;
+
+        // 1. In M+KB mode: KeyW + mouse move go to MK backend
+        hybrid.inject_delta(&InputDelta {
+            mouse_dx: 25,
+            buttons_pressed: w_bit,
+            buttons: w_bit,
+            ..InputDelta::default()
+        });
+        assert_eq!(mk_state.lock().unwrap().held, w_bit);
+        assert_eq!(mk_state.lock().unwrap().dx, 25);
+
+        // 2. Dynamically attach gamepad via lock-free handoff and switch mode -> Gamepad
+        handoff.install(MockPad(Arc::clone(&pad_state))).unwrap();
+        mode.store(InjectionMode::Gamepad as u8, Ordering::Release);
+
+        hybrid.inject_delta(&InputDelta {
+            buttons: a_bit,
+            lx: 16000,
+            ly: -12000,
+            rt: 255,
+            ..InputDelta::default()
+        });
+        // Previous M+KB held key MUST have been released cleanly on mode switch!
+        assert_eq!(mk_state.lock().unwrap().held, 0);
+        assert_eq!(pad_state.lock().unwrap().updates, 1);
+        assert_eq!(pad_state.lock().unwrap().last_report.buttons, XBOX_A);
+        assert_eq!(pad_state.lock().unwrap().last_report.thumb_lx, 16000);
+        assert_eq!(pad_state.lock().unwrap().last_report.right_trigger, 255);
+
+        // 3. Switch back Gamepad -> M+KB: gamepad MUST snap to neutral!
+        mode.store(InjectionMode::MouseKeyboard as u8, Ordering::Release);
+        hybrid.inject_delta(&InputDelta {
+            mouse_dx: 10,
+            ..InputDelta::default()
+        });
+        assert_eq!(pad_state.lock().unwrap().resets, 1);
+        assert_eq!(pad_state.lock().unwrap().last_report, GamepadReport::default());
+        assert_eq!(mk_state.lock().unwrap().dx, 35);
+
+        // 4. Switch back to Gamepad, deflect stick ONLY (buttons == 0), then failsafe release(0)
+        mode.store(InjectionMode::Gamepad as u8, Ordering::Release);
+        hybrid.inject_delta(&InputDelta {
+            lx: 32767,
+            ly: 32767,
+            ..InputDelta::default()
+        });
+        assert_eq!(pad_state.lock().unwrap().last_report.thumb_lx, 32767);
+
+        hybrid.release_buttons(0);
+        assert_eq!(pad_state.lock().unwrap().resets, 2);
+        assert_eq!(pad_state.lock().unwrap().last_report, GamepadReport::default());
     }
 }
