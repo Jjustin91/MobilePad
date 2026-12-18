@@ -1,0 +1,12 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mobilepad-pc"
+path = "src/main.rs"
+
+[dependencies]
+protocol = { path = "../protocol" }
+receiver = { path = "../receiver" }

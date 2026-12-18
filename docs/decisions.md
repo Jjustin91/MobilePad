@@ -1,0 +1,50 @@
+# Architecture & Implementation Decisions
+
+This file records decisions made where `SPEC.md` left implementation details open or ambiguous.
+
+---
+
+## M0 Decisions
+
+### 1. SipHash-2-4 key and tag byte order
+- **Decision:** Parse the 128-bit session key `key[0..16]` as two little-endian `u64` words (`k0 = u64::from_le_bytes(key[0..8])`, `k1 = u64::from_le_bytes(key[8..16])`), feed raw bytes `0..41` directly into SipHash-2-4 (`Hasher::write`, not slice length-prefixed `Hash::hash`), and write the 64-bit output to bytes `41..49` in **little-endian** byte order.
+- **Why:** Matches SPEC section 5 ("All integers little-endian") and the official Aumasson & Bernstein (2012) reference vector (`key = 00..0f`, `msg = 00..0e` → `e5 45 be 49 61 ca 29 a1`). Verified identically in both Rust (`siphasher::sip::SipHasher24`) and pure zero-allocation Kotlin (`PacketWriter.kt`).
+
+### 2. Fixed M0 test key
+- **Decision:** Use `[0x00, 0x01, ..., 0x0F]` (Base64 `AAECAwQFBgcICQoLDA0ODw==`) as the fixed test key for Milestone M0 only, documented in `protocol/PROTOCOL.md`.
+- **Why:** Matches the standard SipHash test key, makes hex dumps easy to inspect, and will be replaced by HKDF-SHA256 pairing keys in M3.
+
+### 3. 64-bit button map allocation & M0 hardcoded button
+- **Decision:** Defined all 64 bits in `protocol/PROTOCOL.md` (bits `0..15` gamepad with bit 15 `RESERVED_15`, bits `16..20` mouse, bits `21..63` 43 fixed IBM PC Set 1 keyboard scancodes covering all 26 letters `A–Z`, digits `1–5`, `Escape`, `Backspace`, `Tab`, `Enter`, `ControlLeft`, `ShiftLeft`, `AltLeft`, `Space`, and `ArrowUp/Down/Left/Right`, using `0xE0xx` to denote extended keys). M0's single full-screen button maps to bit `0` (`GAMEPAD_A`).
+- **Why:** Gives a complete, unit-tested round-tripping scancode table ready for M1 `SendInput` while staying within the 43-bit keyboard budget of v1.
+
+### 4. Echo packet sequence space independence
+- **Decision:** Echo requests (`0x12`) and replies (`0x13`) carry an independent sequence number (`seq`) and echo both `seq` and `ts_us` unchanged, without modifying the input stream's `last_seq` freshness state on the PC receiver.
+- **Why:** Prevents high-rate echo probes (100 Hz live / 1000 Hz benchmark) from interfering with input packet freshness checks or falsely dropping concurrent button packets.
+
+### 5. Debug-build packet printing without violating PC receiver hot-path hard rules
+- **Decision:** In `pc/crates/receiver`, the `TIME_CRITICAL` receiver loop never calls `println!`, `format!`, locks, or heap allocations—even in debug builds. Instead, `#[cfg(debug_assertions)]` enables a preallocated 256-slot lock-free SPSC ring buffer (`DebugRingProducer` / `DebugRingConsumer`). The receiver pushes decoded packets lock-free (dropping if full) and the main CLI thread prints them off the hot path. In `--release` builds, the ring buffer is compiled out completely.
+- **Why:** Satisfies both M0 Deliverable 3 ("prints decoded packets (debug builds only)") and the hard rule ("No logging, allocation, locks, or string formatting in ... the PC receiver loop").
+
+### 6. Session reset on 500 ms failsafe timeout
+- **Decision:** After 500 ms with no valid input packet, `UdpReceiver` resets `SessionState` (`initialized = false`, `last_buttons = 0`).
+- **Why:** Prepares the M1 failsafe hook and guarantees a reconnecting phone starting from `seq = 1` is accepted immediately rather than rejected as stale.
+
+### 7. Android echo sender sharing the connected `DatagramChannel`
+- **Decision:** `SenderThread` owns all writes to the connected `DatagramChannel` (both event-driven input packets and scheduled echo requests), while a dedicated `MobilePadEchoRx` thread blocks on `channel.read()` on the same socket and a background `MobilePadStats` thread computes and emits telemetry to JS at 4 Hz.
+- **Why:** Eliminates multi-writer socket contention, guarantees zero allocations/locks/logs on both hot-path threads, keeps echo traffic on the exact same UDP 4-tuple and `IP_TOS=0xB8` path as input traffic, and keeps JS completely out of the touch/UDP loop.
+
+### 8. Jitter and packet loss formulas
+- **Decision:**
+  - **Jitter:** mean absolute difference between consecutive RTT samples in chronological order across the window (`mean(|rtt[i] - rtt[i-1]|)`).
+  - **Packet loss (live 1000-sample window):** percentage of the last up to 1,000 sent echo probes that have not received a reply, excluding probes sent less than 200 ms ago (in-flight grace window) so healthy in-flight packets are not reported as lost.
+  - **30 s benchmark loss:** `(sent - received) / sent * 100%` evaluated after a 250 ms post-send drain grace window.
+- **Why:** Simple, deterministic, lock-free to collect, and avoids false loss spikes during active probing.
+
+### 9. Expo SDK 58 / React Native 0.88 New Architecture configuration
+- **Decision:** Did not add deprecated `newArchEnabled: true` in `app/app.json` because Expo SDK 58 (`react-native` `0.88.2`) runs exclusively on New Architecture and removed `newArchEnabled` from `ExpoConfig`. Verified in generated Android `gradle.properties`.
+- **Why:** Matches SDK 58 schema cleanly without `expo-doctor` config warnings.
+
+### 10. Zero unapproved dependencies
+- **Decision:** Added only crates listed in `SPEC.md` section 2 (`siphasher` in `protocol`, `windows` in `receiver`, none in `control` or `app`; CLI args parsed with `std::env::args` and Ctrl+C handled via `windows` `SetConsoleCtrlHandler`). On Android, implemented SipHash-2-4 directly in pure Kotlin (`PacketWriter.kt`) with only standard JDK/Android SDK + `expo-modules-core` and `junit:junit:4.13.2` (`testImplementation` only, matching `expo-secure-store` / `expo-camera`).
+- **Why:** Strictly enforces "Use only dependencies listed in spec section 2. Ask before adding others."
