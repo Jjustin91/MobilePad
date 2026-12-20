@@ -18,7 +18,7 @@ use protocol::kdf::{
 use protocol::{SessionKey, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PROTOCOL_VERSION};
 use qrcode::render::unicode;
 use qrcode::QrCode;
-use receiver::KeyRing;
+use receiver::{AtomicInjectionSettings, InjectionSettings, KeyRing};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -335,6 +335,23 @@ impl PairedDeviceStore {
         Err("Device not paired or revoked")
     }
 
+    /// Authenticate an already-paired device for control requests (e.g. live `SETTINGS` updates).
+    /// Does not consume active QR invites and does not reset UDP session epochs.
+    pub fn verify_paired_device(
+        &self,
+        device_id: &str,
+        proof_hex: &str,
+    ) -> Result<PairedDeviceInfo, &'static str> {
+        let clean_id = sanitize_field(device_id, 64);
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dev) = guard.devices.iter().find(|d| d.info.device_id == clean_id) {
+            if verify_hello_proof_hex(&dev.session_key, &clean_id, proof_hex) {
+                return Ok(dev.info.clone());
+            }
+        }
+        Err("Device not paired or revoked")
+    }
+
     /// Instantly revoke a paired device by 1-based list index or `device_id` (exact/prefix).
     pub fn revoke(&self, selector: &str) -> Result<PairedDeviceInfo, String> {
         let sel = selector.trim();
@@ -389,14 +406,69 @@ pub enum AuthOutcome {
     Reconnected(PairedDeviceInfo),
 }
 
+/// Load persisted PC tuning settings from `<data_dir>/settings.tsv` (falling back to defaults).
+pub fn load_settings_file(data_dir: &Path) -> InjectionSettings {
+    let mut s = InjectionSettings::default();
+    let path = data_dir.join("settings.tsv");
+    let Ok(text) = fs::read_to_string(path) else {
+        return s;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let Ok(val) = v.trim().parse::<f32>() else {
+            continue;
+        };
+        match k.trim() {
+            "mouse_sensitivity" => s.mouse_sensitivity = val,
+            "gyro_sensitivity_x" => s.gyro_sensitivity_x = val,
+            "gyro_sensitivity_y" => s.gyro_sensitivity_y = val,
+            "gyro_deadzone_dps" => s.gyro_deadzone_dps = val,
+            "gyro_smoothing" => s.gyro_smoothing = val,
+            "stick_deadzone" => s.stick_deadzone = val,
+            _ => {}
+        }
+    }
+    s.sanitized()
+}
+
+/// Persist sanitized PC tuning settings to `<data_dir>/settings.tsv`.
+pub fn save_settings_file(data_dir: &Path, settings: InjectionSettings) -> io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let s = settings.sanitized();
+    let content = format!(
+        "# MobilePad PC tuning settings (v1)\n\
+         mouse_sensitivity={:.4}\n\
+         gyro_sensitivity_x={:.4}\n\
+         gyro_sensitivity_y={:.4}\n\
+         gyro_deadzone_dps={:.4}\n\
+         gyro_smoothing={:.4}\n\
+         stick_deadzone={:.4}\n",
+        s.mouse_sensitivity,
+        s.gyro_sensitivity_x,
+        s.gyro_sensitivity_y,
+        s.gyro_deadzone_dps,
+        s.gyro_smoothing,
+        s.stick_deadzone,
+    );
+    fs::write(data_dir.join("settings.tsv"), content)
+}
+
 /// Configuration for [`ControlServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ControlConfig {
     pub tcp_bind_addr: SocketAddr,
     pub udp_port: u16,
     pub pc_name: String,
     pub advertise_ip: IpAddr,
     pub enable_mdns: bool,
+    pub settings: Arc<AtomicInjectionSettings>,
+    pub settings_dir: Option<PathBuf>,
 }
 
 impl Default for ControlConfig {
@@ -407,6 +479,8 @@ impl Default for ControlConfig {
             pc_name: detect_pc_name(),
             advertise_ip: IpAddr::V4(detect_best_lan_ipv4()),
             enable_mdns: true,
+            settings: Arc::new(AtomicInjectionSettings::default()),
+            settings_dir: None,
         }
     }
 }
@@ -479,6 +553,8 @@ impl ControlServer {
 
         let udp_port = config.udp_port;
         let pc_name = config.pc_name.clone();
+        let shared_settings = Arc::clone(&config.settings);
+        let settings_dir = config.settings_dir.clone();
 
         runtime.spawn(async move {
             loop {
@@ -494,8 +570,10 @@ impl ControlServer {
                                 let st = Arc::clone(&store);
                                 let cb = Arc::clone(&on_event);
                                 let name = pc_name.clone();
+                                let settings = Arc::clone(&shared_settings);
+                                let sdir = settings_dir.clone();
                                 tokio::spawn(async move {
-                                    handle_tcp_client(stream, peer, udp_port, &name, st, cb).await;
+                                    handle_tcp_client(stream, peer, udp_port, &name, st, settings, sdir, cb).await;
                                 });
                             }
                             Err(_) => {
@@ -556,6 +634,11 @@ pub enum ControlEvent {
     },
     Reconnected {
         device: PairedDeviceInfo,
+        peer: SocketAddr,
+    },
+    SettingsUpdated {
+        device: PairedDeviceInfo,
+        settings: InjectionSettings,
         peer: SocketAddr,
     },
     Rejected {
@@ -620,12 +703,43 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
+/// Extract a flat JSON floating-point field `"key":1.25`.
+fn extract_json_f32(json: &str, key: &str) -> Option<f32> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    token.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn format_settings_json_fields(s: InjectionSettings) -> String {
+    let s = s.sanitized();
+    format!(
+        "\"mouse_sens\":{:.3},\"gyro_sens_x\":{:.2},\"gyro_sens_y\":{:.2},\"gyro_deadzone\":{:.2},\"gyro_smoothing\":{:.3},\"stick_deadzone\":{:.3}",
+        s.mouse_sensitivity,
+        s.gyro_sensitivity_x,
+        s.gyro_sensitivity_y,
+        s.gyro_deadzone_dps,
+        s.gyro_smoothing,
+        s.stick_deadzone,
+    )
+}
+
 async fn handle_tcp_client(
     stream: TcpStream,
     peer: SocketAddr,
     udp_port: u16,
     pc_name: &str,
     store: Arc<PairedDeviceStore>,
+    settings: Arc<AtomicInjectionSettings>,
+    settings_dir: Option<PathBuf>,
     on_event: Arc<dyn Fn(ControlEvent) + Send + Sync>,
 ) {
     let _ = stream.set_nodelay(true);
@@ -642,9 +756,72 @@ async fn handle_tcp_client(
     }
 
     let trimmed = line.trim();
+
+    if let Some(json_part) = trimmed.strip_prefix("SETTINGS").map(str::trim) {
+        let Some(device_id) = extract_json_string(json_part, "device_id") else {
+            let _ = writer
+                .write_all(b"ERR {\"code\":\"bad_request\",\"message\":\"Missing device_id\"}\n")
+                .await;
+            return;
+        };
+        let Some(proof) = extract_json_string(json_part, "proof") else {
+            let _ = writer
+                .write_all(b"ERR {\"code\":\"bad_request\",\"message\":\"Missing proof\"}\n")
+                .await;
+            return;
+        };
+
+        match store.verify_paired_device(&device_id, &proof) {
+            Ok(device) => {
+                let updated = settings.update(|s| {
+                    if let Some(v) = extract_json_f32(json_part, "mouse_sens") {
+                        s.mouse_sensitivity = v;
+                    }
+                    if let Some(v) = extract_json_f32(json_part, "gyro_sens_x") {
+                        s.gyro_sensitivity_x = v;
+                    }
+                    if let Some(v) = extract_json_f32(json_part, "gyro_sens_y") {
+                        s.gyro_sensitivity_y = v;
+                    }
+                    if let Some(v) = extract_json_f32(json_part, "gyro_deadzone") {
+                        s.gyro_deadzone_dps = v;
+                    }
+                    if let Some(v) = extract_json_f32(json_part, "gyro_smoothing") {
+                        s.gyro_smoothing = v;
+                    }
+                    if let Some(v) = extract_json_f32(json_part, "stick_deadzone") {
+                        s.stick_deadzone = v;
+                    }
+                });
+                if let Some(ref dir) = settings_dir {
+                    let _ = save_settings_file(dir, updated);
+                }
+                let reply = format!("OK {{{}}}\n", format_settings_json_fields(updated));
+                let _ = writer.write_all(reply.as_bytes()).await;
+                on_event(ControlEvent::SettingsUpdated {
+                    device,
+                    settings: updated,
+                    peer,
+                });
+            }
+            Err(reason) => {
+                let reply = format!(
+                    "ERR {{\"code\":\"unauthorized\",\"message\":\"{}\"}}\n",
+                    json_escape(reason)
+                );
+                let _ = writer.write_all(reply.as_bytes()).await;
+                on_event(ControlEvent::Rejected {
+                    peer,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        return;
+    }
+
     let Some(json_part) = trimmed.strip_prefix("HELLO").map(str::trim) else {
         let _ = writer
-            .write_all(b"ERR {\"code\":\"bad_request\",\"message\":\"Expected HELLO\"}\n")
+            .write_all(b"ERR {\"code\":\"bad_request\",\"message\":\"Expected HELLO or SETTINGS\"}\n")
             .await;
         return;
     };
@@ -680,16 +857,18 @@ async fn handle_tcp_client(
 
     match store.authenticate_hello(&device_id, &device_name, &proof) {
         Ok(AuthOutcome::NewlyPaired(device)) => {
+            let s_json = format_settings_json_fields(settings.load());
             let reply = format!(
-                "OK {{\"udp_port\":{udp_port},\"pc_name\":\"{}\"}}\n",
+                "OK {{\"udp_port\":{udp_port},\"pc_name\":\"{}\",{s_json}}}\n",
                 json_escape(pc_name)
             );
             let _ = writer.write_all(reply.as_bytes()).await;
             on_event(ControlEvent::NewlyPaired { device, peer });
         }
         Ok(AuthOutcome::Reconnected(device)) => {
+            let s_json = format_settings_json_fields(settings.load());
             let reply = format!(
-                "OK {{\"udp_port\":{udp_port},\"pc_name\":\"{}\"}}\n",
+                "OK {{\"udp_port\":{udp_port},\"pc_name\":\"{}\",{s_json}}}\n",
                 json_escape(pc_name)
             );
             let _ = writer.write_all(reply.as_bytes()).await;
@@ -774,6 +953,8 @@ mod tests {
                 pc_name: "TestPC".to_string(),
                 advertise_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 enable_mdns: false,
+                settings: Arc::new(AtomicInjectionSettings::default()),
+                settings_dir: Some(tmp_dir.clone()),
             },
             Arc::clone(&store),
             Arc::new(|_| {}),
@@ -885,6 +1066,85 @@ mod tests {
 
         ctrl.shutdown();
         rx.stop_and_join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_tcp_settings_sync_persists_and_rejects_revoked_device() {
+        let tmp_dir = std::env::temp_dir().join(format!("mobilepad_settings_test_{}", unix_now()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let key_ring = Arc::new(KeyRing::new());
+        let store = Arc::new(PairedDeviceStore::load(&tmp_dir, Arc::clone(&key_ring)).unwrap());
+        let shared_settings = Arc::new(AtomicInjectionSettings::default());
+
+        let ctrl = ControlServer::start(
+            ControlConfig {
+                tcp_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                udp_port: 47801,
+                pc_name: "SettingsPC".to_string(),
+                advertise_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                enable_mdns: false,
+                settings: Arc::clone(&shared_settings),
+                settings_dir: Some(tmp_dir.clone()),
+            },
+            Arc::clone(&store),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        let tcp_addr = ctrl.local_tcp_addr();
+
+        // Pair a device
+        let invite = store
+            .start_pairing(IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_addr.port(), "SettingsPC")
+            .unwrap();
+        let key = derive_session_key(&invite.secret);
+        let hello_resp = send_tcp_hello(tcp_addr, "phone-s1", "POCO F5", &key);
+        assert!(hello_resp.starts_with("OK "));
+        assert!(hello_resp.contains("\"mouse_sens\":1.000"));
+
+        // Send authenticated SETTINGS update
+        let send_settings = |dev_id: &str, k: &SessionKey, body: &str| -> String {
+            let proof = proof_to_hex(&compute_hello_proof(k, dev_id));
+            let mut stream = StdTcpStream::connect(tcp_addr).unwrap();
+            let line = format!(
+                "SETTINGS {{\"device_id\":\"{dev_id}\",\"proof\":\"{proof}\",{body}}}\n"
+            );
+            stream.write_all(line.as_bytes()).unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut resp = String::new();
+            reader.read_line(&mut resp).unwrap();
+            resp
+        };
+
+        let ok_resp = send_settings(
+            "phone-s1",
+            &key,
+            "\"mouse_sens\":2.25,\"gyro_sens_x\":18.5,\"gyro_sens_y\":14.0,\"gyro_deadzone\":0.8,\"gyro_smoothing\":0.2,\"stick_deadzone\":0.08",
+        );
+        assert!(ok_resp.starts_with("OK "), "got: {ok_resp}");
+
+        let live = shared_settings.load();
+        assert!((live.mouse_sensitivity - 2.25).abs() < 1e-4);
+        assert!((live.gyro_sensitivity_x - 18.5).abs() < 1e-4);
+        assert!((live.gyro_sensitivity_y - 14.0).abs() < 1e-4);
+        assert!((live.gyro_deadzone_dps - 0.8).abs() < 1e-4);
+        assert!((live.gyro_smoothing - 0.2).abs() < 1e-4);
+        assert!((live.stick_deadzone - 0.08).abs() < 1e-4);
+
+        // Persisted to settings.tsv and reloads identically
+        let reloaded = load_settings_file(&tmp_dir);
+        assert!((reloaded.mouse_sensitivity - 2.25).abs() < 1e-3);
+        assert!((reloaded.gyro_sensitivity_x - 18.5).abs() < 1e-3);
+        assert!((reloaded.stick_deadzone - 0.08).abs() < 1e-3);
+
+        // Revoked device MUST be rejected from changing PC settings
+        store.revoke("1").unwrap();
+        let denied = send_settings("phone-s1", &key, "\"mouse_sens\":9.9");
+        assert!(denied.starts_with("ERR "), "got: {denied}");
+        assert!((shared_settings.load().mouse_sensitivity - 2.25).abs() < 1e-4);
+
+        ctrl.shutdown();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

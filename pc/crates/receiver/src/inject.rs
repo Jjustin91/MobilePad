@@ -7,7 +7,7 @@
 //!   batched `SendInput` call per packet using a fixed stack buffer (`[INPUT; 64]`)
 //!   with zero heap allocations, locks, or logging.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use protocol::{buttons, InputDelta};
@@ -86,6 +86,110 @@ impl Default for InjectionSettings {
     }
 }
 
+impl InjectionSettings {
+    #[inline]
+    fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+        if val.is_finite() {
+            val.clamp(min, max)
+        } else {
+            fallback
+        }
+    }
+
+    /// Return a sanitized copy with all fields clamped to safe runtime ranges.
+    #[inline]
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        Self {
+            mouse_sensitivity: Self::clamp_finite(self.mouse_sensitivity, 0.05, 20.0, d.mouse_sensitivity),
+            gyro_sensitivity_x: Self::clamp_finite(self.gyro_sensitivity_x, 0.1, 200.0, d.gyro_sensitivity_x),
+            gyro_sensitivity_y: Self::clamp_finite(self.gyro_sensitivity_y, 0.1, 200.0, d.gyro_sensitivity_y),
+            gyro_deadzone_dps: Self::clamp_finite(self.gyro_deadzone_dps, 0.0, 20.0, d.gyro_deadzone_dps),
+            gyro_smoothing: Self::clamp_finite(self.gyro_smoothing, 0.0, 0.95, d.gyro_smoothing),
+            stick_deadzone: Self::clamp_finite(self.stick_deadzone, 0.0, 0.5, d.stick_deadzone),
+        }
+    }
+}
+
+/// Lock-free atomic container for live PC tuning settings shared between the CLI / TCP
+/// control plane and the `TIME_CRITICAL` UDP receiver thread.
+///
+/// The hot path performs a single `Acquire` load of `version` per packet (zero locks, zero allocs).
+pub struct AtomicInjectionSettings {
+    mouse_sensitivity: AtomicU32,
+    gyro_sensitivity_x: AtomicU32,
+    gyro_sensitivity_y: AtomicU32,
+    gyro_deadzone_dps: AtomicU32,
+    gyro_smoothing: AtomicU32,
+    stick_deadzone: AtomicU32,
+    version: AtomicU64,
+}
+
+impl Default for AtomicInjectionSettings {
+    fn default() -> Self {
+        Self::new(InjectionSettings::default())
+    }
+}
+
+impl AtomicInjectionSettings {
+    pub fn new(initial: InjectionSettings) -> Self {
+        let s = initial.sanitized();
+        Self {
+            mouse_sensitivity: AtomicU32::new(s.mouse_sensitivity.to_bits()),
+            gyro_sensitivity_x: AtomicU32::new(s.gyro_sensitivity_x.to_bits()),
+            gyro_sensitivity_y: AtomicU32::new(s.gyro_sensitivity_y.to_bits()),
+            gyro_deadzone_dps: AtomicU32::new(s.gyro_deadzone_dps.to_bits()),
+            gyro_smoothing: AtomicU32::new(s.gyro_smoothing.to_bits()),
+            stick_deadzone: AtomicU32::new(s.stick_deadzone.to_bits()),
+            version: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn load(&self) -> InjectionSettings {
+        InjectionSettings {
+            mouse_sensitivity: f32::from_bits(self.mouse_sensitivity.load(Ordering::Relaxed)),
+            gyro_sensitivity_x: f32::from_bits(self.gyro_sensitivity_x.load(Ordering::Relaxed)),
+            gyro_sensitivity_y: f32::from_bits(self.gyro_sensitivity_y.load(Ordering::Relaxed)),
+            gyro_deadzone_dps: f32::from_bits(self.gyro_deadzone_dps.load(Ordering::Relaxed)),
+            gyro_smoothing: f32::from_bits(self.gyro_smoothing.load(Ordering::Relaxed)),
+            stick_deadzone: f32::from_bits(self.stick_deadzone.load(Ordering::Relaxed)),
+        }
+        .sanitized()
+    }
+
+    /// Store sanitized settings and bump the monotonic version atomically.
+    pub fn store(&self, next: InjectionSettings) -> InjectionSettings {
+        let s = next.sanitized();
+        self.mouse_sensitivity
+            .store(s.mouse_sensitivity.to_bits(), Ordering::Relaxed);
+        self.gyro_sensitivity_x
+            .store(s.gyro_sensitivity_x.to_bits(), Ordering::Relaxed);
+        self.gyro_sensitivity_y
+            .store(s.gyro_sensitivity_y.to_bits(), Ordering::Relaxed);
+        self.gyro_deadzone_dps
+            .store(s.gyro_deadzone_dps.to_bits(), Ordering::Relaxed);
+        self.gyro_smoothing
+            .store(s.gyro_smoothing.to_bits(), Ordering::Relaxed);
+        self.stick_deadzone
+            .store(s.stick_deadzone.to_bits(), Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Release);
+        s
+    }
+
+    /// Mutate settings in-place and publish atomically.
+    pub fn update(&self, f: impl FnOnce(&mut InjectionSettings)) -> InjectionSettings {
+        let mut cur = self.load();
+        f(&mut cur);
+        self.store(cur)
+    }
+}
+
 /// Abstract injection sink so the receiver loop can run against real Windows `SendInput`,
 /// `--no-inject` dry-run mode, or deterministic unit-test mocks without touching the desktop.
 pub trait InputInjector: Send + 'static {
@@ -145,6 +249,11 @@ impl MouseAccumulator {
     }
 
     #[inline]
+    pub fn set_sensitivity(&mut self, sensitivity: f32) {
+        self.sensitivity = sensitivity.clamp(0.05, 20.0);
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.rem_x = 0.0;
         self.rem_y = 0.0;
@@ -196,6 +305,15 @@ impl GyroProcessor {
             rem_y: 0.0,
             was_enabled: false,
         }
+    }
+
+    #[inline]
+    pub fn apply_settings(&mut self, settings: InjectionSettings) {
+        let s = settings.sanitized();
+        self.sens_x = s.gyro_sensitivity_x;
+        self.sens_y = s.gyro_sensitivity_y;
+        self.deadzone_dps = s.gyro_deadzone_dps;
+        self.smoothing = s.gyro_smoothing;
     }
 
     #[inline]
@@ -462,6 +580,8 @@ mod win_impl {
     pub struct WindowsSendInputInjector {
         mouse: MouseAccumulator,
         gyro: GyroProcessor,
+        shared_settings: Option<Arc<AtomicInjectionSettings>>,
+        settings_version: u64,
     }
 
     impl WindowsSendInputInjector {
@@ -469,6 +589,32 @@ mod win_impl {
             Self {
                 mouse: MouseAccumulator::new(settings.mouse_sensitivity),
                 gyro: GyroProcessor::new(settings),
+                shared_settings: None,
+                settings_version: 0,
+            }
+        }
+
+        pub fn new_shared(shared: Arc<AtomicInjectionSettings>) -> Self {
+            let ver = shared.version();
+            let initial = shared.load();
+            Self {
+                mouse: MouseAccumulator::new(initial.mouse_sensitivity),
+                gyro: GyroProcessor::new(initial),
+                shared_settings: Some(shared),
+                settings_version: ver,
+            }
+        }
+
+        #[inline]
+        fn sync_live_settings(&mut self) {
+            if let Some(ref shared) = self.shared_settings {
+                let ver = shared.version();
+                if ver != self.settings_version {
+                    let s = shared.load();
+                    self.mouse.set_sensitivity(s.mouse_sensitivity);
+                    self.gyro.apply_settings(s);
+                    self.settings_version = ver;
+                }
             }
         }
     }
@@ -476,6 +622,7 @@ mod win_impl {
     impl InputInjector for WindowsSendInputInjector {
         #[inline]
         fn inject_delta(&mut self, delta: &InputDelta) -> u32 {
+            self.sync_live_settings();
             let (mdx, mdy) = self.mouse.scale(delta.mouse_dx, delta.mouse_dy);
             let (gdx, gdy) = self.gyro.process(
                 delta.gyro_dx,
@@ -528,6 +675,8 @@ pub struct ModeSwitchingInjector<M: InputInjector, G: GamepadSink> {
     gamepad: Option<Box<G>>,
     active_mode: Arc<AtomicU8>,
     gamepad_handoff: Arc<GamepadHandoff<G>>,
+    shared_settings: Option<Arc<AtomicInjectionSettings>>,
+    settings_version: u64,
     last_mode: InjectionMode,
     held_mk_buttons: u64,
 }
@@ -549,15 +698,41 @@ impl<M: InputInjector, G: GamepadSink> ModeSwitchingInjector<M, G> {
             gamepad,
             active_mode,
             gamepad_handoff,
+            shared_settings: None,
+            settings_version: 0,
             last_mode,
             held_mk_buttons: 0,
         }
     }
 
+    pub fn with_shared_settings(mut self, shared: Arc<AtomicInjectionSettings>) -> Self {
+        let ver = shared.version();
+        let s = shared.load();
+        if let Some(ref mut pad) = self.gamepad {
+            pad.set_stick_deadzone(s.stick_deadzone);
+        }
+        self.shared_settings = Some(shared);
+        self.settings_version = ver;
+        self
+    }
+
     #[inline]
     fn poll_pending_gamepad(&mut self) {
-        if let Some(pad) = self.gamepad_handoff.take_if_pending() {
+        if let Some(mut pad) = self.gamepad_handoff.take_if_pending() {
+            if let Some(ref shared) = self.shared_settings {
+                pad.set_stick_deadzone(shared.load().stick_deadzone);
+            }
             self.gamepad = Some(pad);
+        }
+        if let Some(ref shared) = self.shared_settings {
+            let ver = shared.version();
+            if ver != self.settings_version {
+                let dz = shared.load().stick_deadzone;
+                if let Some(ref mut pad) = self.gamepad {
+                    pad.set_stick_deadzone(dz);
+                }
+                self.settings_version = ver;
+            }
         }
     }
 }
@@ -898,5 +1073,39 @@ mod tests {
         hybrid.release_buttons(0);
         assert_eq!(pad_state.lock().unwrap().resets, 2);
         assert_eq!(pad_state.lock().unwrap().last_report, GamepadReport::default());
+    }
+
+    #[test]
+    fn atomic_injection_settings_sanitizes_and_bumps_version_lock_free() {
+        let shared = AtomicInjectionSettings::default();
+        let v0 = shared.version();
+        let updated = shared.store(InjectionSettings {
+            mouse_sensitivity: 2.5,
+            gyro_sensitivity_x: 24.0,
+            gyro_sensitivity_y: 18.0,
+            gyro_deadzone_dps: 0.8,
+            gyro_smoothing: 0.25,
+            stick_deadzone: 0.12,
+        });
+        assert!(shared.version() > v0);
+        assert_eq!(updated.mouse_sensitivity, 2.5);
+        assert_eq!(shared.load().gyro_sensitivity_x, 24.0);
+        assert_eq!(shared.load().stick_deadzone, 0.12);
+
+        // Out-of-range and NaN values clamp cleanly
+        let clamped = shared.store(InjectionSettings {
+            mouse_sensitivity: f32::NAN,
+            gyro_sensitivity_x: 999.0,
+            gyro_sensitivity_y: -5.0,
+            gyro_deadzone_dps: -1.0,
+            gyro_smoothing: 1.5,
+            stick_deadzone: 0.9,
+        });
+        assert_eq!(clamped.mouse_sensitivity, InjectionSettings::default().mouse_sensitivity);
+        assert_eq!(clamped.gyro_sensitivity_x, 200.0);
+        assert_eq!(clamped.gyro_sensitivity_y, 0.1);
+        assert_eq!(clamped.gyro_deadzone_dps, 0.0);
+        assert_eq!(clamped.gyro_smoothing, 0.95);
+        assert_eq!(clamped.stick_deadzone, 0.5);
     }
 }

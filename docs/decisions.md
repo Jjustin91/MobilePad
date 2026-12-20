@@ -137,6 +137,45 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** Updated `receiver_loop` failsafe, session-switch, key-revocation, and shutdown paths to invoke `injector.release_buttons(held)` unconditionally even when `held == 0`, so `ViGEmGamepad::reset_neutral()` always centers deflected analog sticks (`lx/ly/rx/ry`) and zeroes triggers (`lt/rt`) when no digital buttons were held.
 - **Why:** Satisfies `SPEC.md` §5 ("If no packet is received for 500 ms, release all held buttons/keys and zero sticks") while `WindowsSendInputInjector` still skips `SendInput` when `held == 0`.
 
+---
+
+## M6 Decisions
+
+### 28. Zero new npm dependencies for profile persistence, drag/resize editor, and JSON file import/export
+- **Decision:** Stored user profiles in `<documentDirectory>/mobilepad_profiles_v1.json` via Expo SDK 58's already-bundled native `FileSystem` module (`requireOptionalNativeModule('FileSystem')`), implemented drag/resize directly with React Native's built-in `PanResponder`, and implemented JSON import/export via Android's native SAF file/folder pickers (`FileSystem.pickFileAsync` / `pickDirectoryAsync`) plus React Native `Share.share` and a direct clipboard paste/copy text box.
+- **Why:** Strictly obeys `SPEC.md` §14 rule 6 (zero unapproved packages), avoids `expo-secure-store`'s 2 KB size warning for large custom layouts, keeps touch-to-UDP hot paths completely untouched, and works immediately over Metro without an APK rebuild.
+
+### 29. Four built-in templates plus Blank canvas and snap-to-grid editing
+- **Decision:** Added `PRESET_SIMPLE_KEYBOARD` alongside `PRESET_FPS`, `PRESET_GAMEPAD`, and `PRESET_DESKTOP` (fulfilling SPEC §7's FPS / gamepad / simple keyboard templates), plus a `Blank` from-scratch option, optional 2% / 5% snap grid, fine 1% position/size steppers, and `Send Back` / `Bring Front` z-order controls in `LayoutEditorScreen`.
+- **Why:** Lets users build a clean, aligned custom layout from scratch (including buttons overlaid on top of a background Look touchpad) in well under 3 minutes and push it live to native `ControllerView` immediately via `compileLayout` + `setLayout`.
+
+---
+
+## M7 Decisions
+
+### 30. Small UDP socket buffers (`16 KB`), DSCP EF (`0xB8`) kernel readback, and optional PC core affinity
+- **Decision:** Configured `SO_RCVBUF` / `SO_SNDBUF` to `16,384` bytes on Android `DatagramChannel` and `SO_RCVBUF = 16,384` bytes + `IP_TOS = 0xB8` on Windows `UdpSocket` (via `windows` crate `Win32_Networking_WinSock`), reading back actual kernel options for runtime verification in the PC startup banner and Android Settings diagnostics. Added `--pin-core <N>` on PC using `SetThreadAffinityMask`.
+- **Why:** Prevents stale datagrams from queuing in oversized OS buffers, proves DSCP EF (`0xB8`) marking is applied on Android, and lets users pin the `TIME_CRITICAL` receiver thread to a dedicated core for lower tail jitter.
+
+### 31. Auto-renewed WakeLock lease & Settings-controlled echo probe overhead
+- **Decision:** Replaced the fixed 1-hour `WakeLock` timeout with a 15-minute lease renewed every 5 minutes off the hot path in `runStatsLoop()`, and tied continuous 100 Hz echo probing to the persisted **Debug Latency Overlay** toggle in Settings (stopping background echo probes when the overlay is disabled, while still running 1000 Hz during explicit 30 s benchmarks). Added **p99 consecutive jitter** (`jitterP99Ms`) to `BenchmarkSummary`.
+- **Why:** Prevents wake-lock expiration during long soak sessions, removes unnecessary radio wakeups during gameplay when diagnostics aren't needed, and reports exact p99 jitter for M7 acceptance verification.
+
+### 32. In-app OEM battery optimization warning, anti-cheat disclosure, and sticky immersive fullscreen
+- **Decision:** Added `getDeviceDiagnostics()` + `openBatteryOptimizationSettings()` + `setImmersiveMode(true)` in `MobilepadNativeModule.kt` and exposed them in `SettingsModal.tsx` alongside the `SPEC.md` §12 anti-cheat and Windows Firewall documentation.
+- **Why:** Directly warns users on aggressive OEM ROMs (e.g., Xiaomi/HyperOS) if battery restrictions are active, documents anti-cheat boundaries transparently, and provides full edge-to-edge playable screen space.
+
+---
+
+## Post-M7 Enhancements
+
+### 33. Lock-free live PC sensitivity/deadzone tuning with persisted `settings.tsv` and authenticated TCP `SETTINGS` sync
+- **Decision:** Added `AtomicInjectionSettings` (six `AtomicU32` bit-packed `f32`s + monotonic `AtomicU64` version) shared between the UDP receiver hot path, PC interactive CLI (`sens`, `gyro`, `gyro-dz`, `smooth`, `deadzone`, `settings`, `reset-settings`), and TCP control channel (`SETTINGS {"device_id","proof",...}` verified with the paired HKDF-SHA256 proof; `HELLO` `OK` now also returns active tuning values). Values sanitize safely and persist in `<data_dir>/settings.tsv`. Phone `SettingsModal` displays live thumb-friendly controls synced over debounced TCP 47800.
+- **Why:** Preserves `SPEC.md` §4 rules 4 & 5 completely — zero locking/allocation on the UDP receiver hot path (one `Acquire` load of `version` per packet) and 100% of mouse/gyro/deadzone math remains on the PC while giving players instant tuning from either phone or PC without disconnecting.
+
+
+
+
 
 
 

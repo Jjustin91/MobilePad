@@ -1,0 +1,3 @@
+cargo:rerun-if-changed=assets/mobilepad.ico
+cargo:rerun-if-changed=assets/mobilepad.rc
+cargo:rustc-link-arg-bin=mobilepad-pc=C:\Users\jonat\Documents\mobilepad\pc\target\release\build\app/4e702ca595d616bc\out\mobilepad.res

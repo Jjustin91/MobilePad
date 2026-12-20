@@ -11,6 +11,7 @@ vigem-client = "0.1"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Media",
+    "Win32_Networking_WinSock",
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

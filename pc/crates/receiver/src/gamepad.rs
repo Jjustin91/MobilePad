@@ -191,6 +191,10 @@ pub trait GamepadSink: Send + 'static {
 
     /// Immediately center all sticks, zero triggers, and release all buttons.
     fn reset_neutral(&mut self) -> u32;
+
+    /// Update PC-side radial stick deadzone (`0.0..=0.5`) live on the hot path (zero allocations).
+    #[inline]
+    fn set_stick_deadzone(&mut self, _deadzone: f32) {}
 }
 
 /// Lock-free, zero-hot-path-allocation handoff slot allowing the off-hot-path control/CLI
@@ -363,6 +367,11 @@ mod win_vigem {
             } else {
                 0
             }
+        }
+
+        #[inline]
+        fn set_stick_deadzone(&mut self, deadzone: f32) {
+            self.stick_deadzone = deadzone.clamp(0.0, 0.5);
         }
     }
 

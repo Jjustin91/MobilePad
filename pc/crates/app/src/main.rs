@@ -1,8 +1,8 @@
-//! MobilePad PC Companion CLI (Milestone M5)
+//! MobilePad PC Companion CLI (M7 / v1.0)
 //!
 //! - UDP receiver on dedicated `TIME_CRITICAL` thread (port 47801) backed by lock-free `KeyRing`
-//! - Mouse/Keyboard (`SendInput`) + Virtual Xbox 360 Gamepad (`ViGEmBus`) with lock-free mode switching
-//! - Async TCP pairing & reconnect server (port 47800) + mDNS `_mobilepad._tcp.local.`
+//! - Mouse/Keyboard (`SendInput`) + Virtual Xbox 360 Gamepad (`ViGEmBus`) with lock-free mode & sensitivity updates
+//! - Async TCP pairing, reconnect, and live tuning server (port 47800) + mDNS `_mobilepad._tcp.local.`
 //! - Terminal QR code pairing + visible paired-devices list with instant `revoke`
 
 use std::io::{self, BufRead, Write};
@@ -14,8 +14,9 @@ use std::thread;
 use std::time::Duration;
 
 use control::{
-    default_data_dir, detect_best_lan_ipv4, detect_pc_name, ControlConfig, ControlEvent,
-    ControlServer, PairedDeviceStore, MDNS_SERVICE_TYPE,
+    default_data_dir, detect_best_lan_ipv4, detect_pc_name, load_settings_file,
+    save_settings_file, ControlConfig, ControlEvent, ControlServer, PairedDeviceStore,
+    MDNS_SERVICE_TYPE,
 };
 use protocol::{SessionKey, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 #[cfg(debug_assertions)]
@@ -23,9 +24,43 @@ use receiver::FaultInjectionConfig;
 #[cfg(windows)]
 use receiver::{GamepadHandoff, HybridInjector, ViGEmGamepad, WindowsSendInputInjector};
 use receiver::{
-    install_ctrl_c_handler, InjectionMode, InjectionSettings, KeyRing, NoopInjector,
-    ReceiverConfig, UdpReceiver,
+    install_ctrl_c_handler, AtomicInjectionSettings, InjectionMode, InjectionSettings, KeyRing,
+    NoopInjector, ReceiverConfig, UdpReceiver,
 };
+
+#[derive(Default)]
+struct SettingsOverrides {
+    mouse_sensitivity: Option<f32>,
+    gyro_sensitivity_x: Option<f32>,
+    gyro_sensitivity_y: Option<f32>,
+    gyro_deadzone_dps: Option<f32>,
+    gyro_smoothing: Option<f32>,
+    stick_deadzone: Option<f32>,
+}
+
+impl SettingsOverrides {
+    fn apply_to(&self, mut base: InjectionSettings) -> InjectionSettings {
+        if let Some(v) = self.mouse_sensitivity {
+            base.mouse_sensitivity = v;
+        }
+        if let Some(v) = self.gyro_sensitivity_x {
+            base.gyro_sensitivity_x = v;
+        }
+        if let Some(v) = self.gyro_sensitivity_y {
+            base.gyro_sensitivity_y = v;
+        }
+        if let Some(v) = self.gyro_deadzone_dps {
+            base.gyro_deadzone_dps = v;
+        }
+        if let Some(v) = self.gyro_smoothing {
+            base.gyro_smoothing = v;
+        }
+        if let Some(v) = self.stick_deadzone {
+            base.stick_deadzone = v;
+        }
+        base.sanitized()
+    }
+}
 
 struct CliOptions {
     bind_ip: IpAddr,
@@ -36,7 +71,8 @@ struct CliOptions {
     data_dir: PathBuf,
     inject: bool,
     mode: InjectionMode,
-    settings: InjectionSettings,
+    pin_core: Option<usize>,
+    settings_overrides: SettingsOverrides,
     enable_mdns: bool,
     dev_test_key: bool,
     show_qr_on_start: bool,
@@ -64,7 +100,8 @@ fn parse_args() -> Result<CliOptions, String> {
     let mut data_dir = default_data_dir();
     let mut inject = true;
     let mut mode = InjectionMode::MouseKeyboard;
-    let mut settings = InjectionSettings::default();
+    let mut pin_core: Option<usize> = None;
+    let mut settings_overrides = SettingsOverrides::default();
     let mut enable_mdns = true;
     let mut dev_test_key = false;
     let mut show_qr_on_start = false;
@@ -116,7 +153,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || v <= 0.0 {
                     return Err(format!("--sensitivity must be > 0, got {v}"));
                 }
-                settings.mouse_sensitivity = v;
+                settings_overrides.mouse_sensitivity = Some(v);
             }
             "--gyro-sens" => {
                 let val = args.next().ok_or("Missing value for --gyro-sens")?;
@@ -126,8 +163,8 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || v <= 0.0 {
                     return Err(format!("--gyro-sens must be > 0, got {v}"));
                 }
-                settings.gyro_sensitivity_x = v;
-                settings.gyro_sensitivity_y = v;
+                settings_overrides.gyro_sensitivity_x = Some(v);
+                settings_overrides.gyro_sensitivity_y = Some(v);
             }
             "--gyro-sens-x" => {
                 let val = args.next().ok_or("Missing value for --gyro-sens-x")?;
@@ -137,7 +174,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || v <= 0.0 {
                     return Err(format!("--gyro-sens-x must be > 0, got {v}"));
                 }
-                settings.gyro_sensitivity_x = v;
+                settings_overrides.gyro_sensitivity_x = Some(v);
             }
             "--gyro-sens-y" => {
                 let val = args.next().ok_or("Missing value for --gyro-sens-y")?;
@@ -147,7 +184,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || v <= 0.0 {
                     return Err(format!("--gyro-sens-y must be > 0, got {v}"));
                 }
-                settings.gyro_sensitivity_y = v;
+                settings_overrides.gyro_sensitivity_y = Some(v);
             }
             "--gyro-deadzone" => {
                 let val = args.next().ok_or("Missing value for --gyro-deadzone")?;
@@ -157,7 +194,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || v < 0.0 {
                     return Err(format!("--gyro-deadzone must be >= 0, got {v}"));
                 }
-                settings.gyro_deadzone_dps = v;
+                settings_overrides.gyro_deadzone_dps = Some(v);
             }
             "--gyro-smoothing" => {
                 let val = args.next().ok_or("Missing value for --gyro-smoothing")?;
@@ -167,7 +204,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || !(0.0..=0.95).contains(&v) {
                     return Err(format!("--gyro-smoothing must be in 0.0..=0.95, got {v}"));
                 }
-                settings.gyro_smoothing = v;
+                settings_overrides.gyro_smoothing = Some(v);
             }
             "--mode" | "-m" => {
                 let val = args.next().ok_or("Missing value for --mode")?;
@@ -183,7 +220,17 @@ fn parse_args() -> Result<CliOptions, String> {
                 if !v.is_finite() || !(0.0..=0.5).contains(&v) {
                     return Err(format!("--stick-deadzone must be in 0.0..=0.5, got {v}"));
                 }
-                settings.stick_deadzone = v;
+                settings_overrides.stick_deadzone = Some(v);
+            }
+            "--pin-core" => {
+                let val = args.next().ok_or("Missing value for --pin-core")?;
+                let core = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --pin-core CPU index: {val}"))?;
+                if core >= (usize::BITS as usize) {
+                    return Err(format!("--pin-core must be < {}, got {core}", usize::BITS));
+                }
+                pin_core = Some(core);
             }
             "--no-inject" => inject = false,
             "--no-mdns" => enable_mdns = false,
@@ -206,7 +253,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 fault.reorder_pct = parse_pct("--reorder-pct", &val)?;
             }
             "--help" | "-h" => {
-                println!("MobilePad PC Companion (M5)");
+                println!("MobilePad PC Companion (M7 / v1.0)");
                 println!("Usage: mobilepad-pc [OPTIONS]");
                 println!("  -m, --mode <MODE>          Injection mode: `mk`/`mouse_keyboard` (default) or `gamepad`");
                 println!("  -p, --port <PORT>          UDP input port (default: {DEFAULT_UDP_PORT})");
@@ -222,6 +269,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 println!("      --gyro-deadzone <DPS>  Gyro stillness deadzone in deg/s (default: 1.2)");
                 println!("      --gyro-smoothing <0..0.95> Gyro low-pass smoothing (default: 0.0 = off)");
                 println!("      --stick-deadzone <0..0.5>  PC radial stick deadzone in gamepad mode (default: 0.0)");
+                println!("      --pin-core <CORE>      Pin UDP receiver thread to a logical CPU core (e.g. 2)");
                 println!("      --pair                 Always display a fresh pairing QR on startup");
                 println!("      --no-mdns              Disable mDNS advertisement");
                 println!("      --no-inject            Receive & verify without injecting input");
@@ -254,7 +302,8 @@ fn parse_args() -> Result<CliOptions, String> {
         data_dir,
         inject,
         mode,
-        settings,
+        pin_core,
+        settings_overrides,
         enable_mdns,
         dev_test_key,
         show_qr_on_start,
@@ -289,6 +338,29 @@ fn print_pairing_qr(store: &PairedDeviceStore, advertise_ip: IpAddr, tcp_port: u
     }
 }
 
+fn print_tuning_settings(s: InjectionSettings) {
+    println!("=== PC Sensitivity & Tuning ===");
+    println!("  Mouse sensitivity   : {:.2}  (command: `sens <0.05..20.0>`)", s.mouse_sensitivity);
+    println!(
+        "  Gyro sensitivity    : X={:.1}, Y={:.1} counts/deg  (command: `gyro <xy | x y>`)",
+        s.gyro_sensitivity_x, s.gyro_sensitivity_y
+    );
+    println!(
+        "  Gyro deadzone       : {:.2} deg/s  (command: `gyro-dz <0..20>`)",
+        s.gyro_deadzone_dps
+    );
+    println!(
+        "  Gyro smoothing      : {:.2}  (command: `smooth <0..0.95>`)",
+        s.gyro_smoothing
+    );
+    println!(
+        "  Gamepad stick dz    : {:.2} ({:.0}%)  (command: `deadzone <0..0.5>`)",
+        s.stick_deadzone,
+        s.stick_deadzone * 100.0
+    );
+    println!("  (Changes apply immediately without disconnecting and save to settings.tsv)\n");
+}
+
 fn main() {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -311,6 +383,10 @@ fn main() {
         }
     };
 
+    let saved_settings = load_settings_file(&opts.data_dir);
+    let initial_settings = opts.settings_overrides.apply_to(saved_settings);
+    let shared_settings = Arc::new(AtomicInjectionSettings::new(initial_settings));
+
     let active_mode = Arc::new(AtomicU8::new(opts.mode as u8));
     #[cfg(windows)]
     let gamepad_handoff = Arc::new(GamepadHandoff::<ViGEmGamepad>::new());
@@ -321,7 +397,8 @@ fn main() {
     let udp_bind = SocketAddr::new(opts.bind_ip, opts.udp_port);
     let mut rx_cfg = ReceiverConfig::with_key_ring(udp_bind, Arc::clone(&key_ring));
     rx_cfg.inject = opts.inject;
-    rx_cfg.settings = opts.settings;
+    rx_cfg.settings = initial_settings;
+    rx_cfg.pin_core = opts.pin_core;
     #[cfg(debug_assertions)]
     {
         rx_cfg.fault = opts.fault;
@@ -333,7 +410,7 @@ fn main() {
         #[cfg(windows)]
         {
             let initial_pad = if opts.mode == InjectionMode::Gamepad {
-                match ViGEmGamepad::connect(opts.settings.stick_deadzone) {
+                match ViGEmGamepad::connect(initial_settings.stick_deadzone) {
                     Ok(mut pad) => {
                         xbox_user_index = pad.user_index();
                         Some(pad)
@@ -351,11 +428,12 @@ fn main() {
             };
 
             let injector = HybridInjector::new(
-                WindowsSendInputInjector::new(opts.settings),
+                WindowsSendInputInjector::new_shared(Arc::clone(&shared_settings)),
                 Arc::clone(&active_mode),
                 Arc::clone(&gamepad_handoff),
                 initial_pad,
-            );
+            )
+            .with_shared_settings(Arc::clone(&shared_settings));
             UdpReceiver::start_with_injector(rx_cfg, injector)
         }
         #[cfg(not(windows))]
@@ -394,6 +472,8 @@ fn main() {
             pc_name: opts.pc_name.clone(),
             advertise_ip: opts.advertise_ip,
             enable_mdns: opts.enable_mdns,
+            settings: Arc::clone(&shared_settings),
+            settings_dir: Some(opts.data_dir.clone()),
         },
         Arc::clone(&store),
         Arc::new(move |ev| match ev {
@@ -410,8 +490,25 @@ fn main() {
                     device.device_name, device.device_id, peer
                 );
             }
+            ControlEvent::SettingsUpdated {
+                device,
+                settings,
+                peer,
+            } => {
+                println!(
+                    "\n[TUNING] Synced from '{}' ({}): mouse={:.2} gyro=({:.1},{:.1}) dz={:.1}°/s smooth={:.2} stick_dz={:.2}",
+                    device.device_name,
+                    peer,
+                    settings.mouse_sensitivity,
+                    settings.gyro_sensitivity_x,
+                    settings.gyro_sensitivity_y,
+                    settings.gyro_deadzone_dps,
+                    settings.gyro_smoothing,
+                    settings.stick_deadzone
+                );
+            }
             ControlEvent::Rejected { peer, reason } => {
-                println!("\n[AUTH] Rejected TCP HELLO from {peer}: {reason}");
+                println!("\n[AUTH] Rejected TCP request from {peer}: {reason}");
             }
         }),
     ) {
@@ -429,7 +526,7 @@ fn main() {
     thread::sleep(Duration::from_millis(20));
     let init_stats = rx.stats().snapshot();
 
-    println!("MobilePad PC Companion (M5)");
+    println!("MobilePad PC Companion (M7 / v1.0)");
     println!("  PC Name          : {}", opts.pc_name);
     println!("  UDP Input        : {}", rx.local_addr());
     println!("  TCP Pairing      : {}", ctrl.local_tcp_addr());
@@ -453,12 +550,12 @@ fn main() {
                         format!(
                             "Gamepad (ViGEmBus Xbox 360, XInput slot #{}, stick_dz={:.2})",
                             idx + 1,
-                            opts.settings.stick_deadzone
+                            initial_settings.stick_deadzone
                         )
                     } else {
                         format!(
                             "Gamepad (ViGEmBus Xbox 360 connected, stick_dz={:.2})",
-                            opts.settings.stick_deadzone
+                            initial_settings.stick_deadzone
                         )
                     }
                 }
@@ -474,25 +571,36 @@ fn main() {
         if opts.inject {
             format!(
                 "ENABLED (mouse={:.2}, gyro=({:.1},{:.1}) dz={:.1}°/s smooth={:.2}, stick_dz={:.2})",
-                opts.settings.mouse_sensitivity,
-                opts.settings.gyro_sensitivity_x,
-                opts.settings.gyro_sensitivity_y,
-                opts.settings.gyro_deadzone_dps,
-                opts.settings.gyro_smoothing,
-                opts.settings.stick_deadzone
+                initial_settings.mouse_sensitivity,
+                initial_settings.gyro_sensitivity_x,
+                initial_settings.gyro_sensitivity_y,
+                initial_settings.gyro_deadzone_dps,
+                initial_settings.gyro_smoothing,
+                initial_settings.stick_deadzone
             )
         } else {
             "DISABLED (--no-inject)".to_string()
         }
     );
     println!(
-        "  Receiver priority: {} | Timer: {}",
+        "  Receiver tuning  : {} | Timer: {} | Affinity: {} | SO_RCVBUF: {} B | IP_TOS: {}",
         if init_stats.priority_elevated {
-            "THREAD_PRIORITY_TIME_CRITICAL"
+            "TIME_CRITICAL"
         } else {
             "default"
         },
-        if init_stats.timer_period_set { "1 ms" } else { "default" }
+        if init_stats.timer_period_set { "1 ms" } else { "default" },
+        if init_stats.pinned_core >= 0 {
+            format!("Core #{}", init_stats.pinned_core)
+        } else {
+            "auto".to_string()
+        },
+        init_stats.rcvbuf_bytes,
+        if init_stats.ip_tos >= 0 {
+            format!("0x{:02X}", init_stats.ip_tos)
+        } else {
+            "os-default".to_string()
+        }
     );
     if opts.dev_test_key {
         println!("  Auth mode        : Paired keys + DEV TEST KEY (--dev-test-key)");
@@ -519,19 +627,22 @@ fn main() {
     print_paired_devices(&store);
     if store.count() == 0 || opts.show_qr_on_start {
         print_pairing_qr(&store, opts.advertise_ip, ctrl.local_tcp_addr().port(), &opts.pc_name);
+        println!("Firewall tip: If your phone cannot reach this PC, type `firewall` for the Windows Firewall commands.\n");
     }
-    println!("Commands: `mode <mk|gamepad>` | `pair` | `list` | `revoke <num|id>` | `stats` | `quit` (or Ctrl+C)\n");
+    println!("Commands: `mode <mk|gamepad>` | `sens` | `gyro` | `settings` | `pair` | `list` | `revoke <num|id>` | `stats` | `help` | `quit`\n");
 
     // Off-hot-path interactive CLI command reader thread
     let cmd_stop = Arc::clone(&stop);
     let cmd_store = Arc::clone(&store);
     let cmd_stats = Arc::clone(rx.stats());
     let cmd_mode = Arc::clone(&active_mode);
+    let cmd_settings = Arc::clone(&shared_settings);
+    let cmd_data_dir = opts.data_dir.clone();
     #[cfg(windows)]
     let cmd_handoff = Arc::clone(&gamepad_handoff);
     let cmd_inject = opts.inject;
-    let cmd_stick_dz = opts.settings.stick_deadzone;
     let cmd_adv_ip = opts.advertise_ip;
+    let cmd_udp_port = rx.local_addr().port();
     let cmd_tcp_port = ctrl.local_tcp_addr().port();
     let cmd_pc_name = opts.pc_name.clone();
     thread::Builder::new()
@@ -584,7 +695,8 @@ fn main() {
                                             #[cfg(windows)]
                                             {
                                                 if !cmd_handoff.is_installed() {
-                                                    match ViGEmGamepad::connect(cmd_stick_dz) {
+                                                    let dz = cmd_settings.load().stick_deadzone;
+                                                    match ViGEmGamepad::connect(dz) {
                                                         Ok(pad) => {
                                                             if cmd_handoff.install(pad).is_ok() {
                                                                 cmd_mode.store(
@@ -612,7 +724,6 @@ fn main() {
                                             }
                                             #[cfg(not(windows))]
                                             {
-                                                let _ = cmd_stick_dz;
                                                 println!("[ERROR] {}", receiver::ViGEmError::UnsupportedPlatform);
                                             }
                                         }
@@ -623,6 +734,154 @@ fn main() {
                                         }
                                     }
                                 }
+                            }
+                            "settings" | "tuning" => {
+                                print_tuning_settings(cmd_settings.load());
+                            }
+                            "sens" | "sensitivity" => {
+                                if arg.is_empty() {
+                                    println!(
+                                        "[TUNING] Mouse sensitivity: {:.2} (use `sens <0.05..20.0>`)",
+                                        cmd_settings.load().mouse_sensitivity
+                                    );
+                                } else if let Ok(v) = arg.parse::<f32>() {
+                                    if v.is_finite() && v > 0.0 {
+                                        let updated = cmd_settings.update(|s| {
+                                            s.mouse_sensitivity = v;
+                                        });
+                                        let _ = save_settings_file(&cmd_data_dir, updated);
+                                        println!(
+                                            "[TUNING] Mouse sensitivity set to {:.2} (live & saved).",
+                                            updated.mouse_sensitivity
+                                        );
+                                    } else {
+                                        println!("[TUNING] Sensitivity must be > 0 (e.g. `sens 1.5`).");
+                                    }
+                                } else {
+                                    println!("[TUNING] Invalid number '{arg}'. Usage: `sens 1.5`");
+                                }
+                            }
+                            "gyro" => {
+                                if arg.is_empty() {
+                                    let s = cmd_settings.load();
+                                    println!(
+                                        "[TUNING] Gyro sensitivity: X={:.1}, Y={:.1} counts/deg (use `gyro <xy>` or `gyro <x> <y>`)",
+                                        s.gyro_sensitivity_x, s.gyro_sensitivity_y
+                                    );
+                                } else {
+                                    let nums: Vec<f32> = arg
+                                        .split_whitespace()
+                                        .filter_map(|t| t.parse::<f32>().ok())
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .collect();
+                                    match nums.as_slice() {
+                                        [xy] => {
+                                            let updated = cmd_settings.update(|s| {
+                                                s.gyro_sensitivity_x = *xy;
+                                                s.gyro_sensitivity_y = *xy;
+                                            });
+                                            let _ = save_settings_file(&cmd_data_dir, updated);
+                                            println!(
+                                                "[TUNING] Gyro sensitivity set to X={:.1}, Y={:.1} counts/deg (live & saved).",
+                                                updated.gyro_sensitivity_x, updated.gyro_sensitivity_y
+                                            );
+                                        }
+                                        [x, y] => {
+                                            let updated = cmd_settings.update(|s| {
+                                                s.gyro_sensitivity_x = *x;
+                                                s.gyro_sensitivity_y = *y;
+                                            });
+                                            let _ = save_settings_file(&cmd_data_dir, updated);
+                                            println!(
+                                                "[TUNING] Gyro sensitivity set to X={:.1}, Y={:.1} counts/deg (live & saved).",
+                                                updated.gyro_sensitivity_x, updated.gyro_sensitivity_y
+                                            );
+                                        }
+                                        _ => {
+                                            println!("[TUNING] Usage: `gyro 15` or `gyro 18 12`");
+                                        }
+                                    }
+                                }
+                            }
+                            "gyro-dz" | "gyrodz" => {
+                                if arg.is_empty() {
+                                    println!(
+                                        "[TUNING] Gyro deadzone: {:.2} deg/s (use `gyro-dz <0..20>`)",
+                                        cmd_settings.load().gyro_deadzone_dps
+                                    );
+                                } else if let Ok(v) = arg.parse::<f32>() {
+                                    if v.is_finite() && v >= 0.0 {
+                                        let updated = cmd_settings.update(|s| {
+                                            s.gyro_deadzone_dps = v;
+                                        });
+                                        let _ = save_settings_file(&cmd_data_dir, updated);
+                                        println!(
+                                            "[TUNING] Gyro deadzone set to {:.2} deg/s (live & saved).",
+                                            updated.gyro_deadzone_dps
+                                        );
+                                    } else {
+                                        println!("[TUNING] Gyro deadzone must be >= 0 (e.g. `gyro-dz 1.2`).");
+                                    }
+                                } else {
+                                    println!("[TUNING] Invalid number '{arg}'. Usage: `gyro-dz 1.2`");
+                                }
+                            }
+                            "smooth" | "smoothing" => {
+                                if arg.is_empty() {
+                                    println!(
+                                        "[TUNING] Gyro smoothing: {:.2} (use `smooth <0.0..0.95>`)",
+                                        cmd_settings.load().gyro_smoothing
+                                    );
+                                } else if let Ok(v) = arg.parse::<f32>() {
+                                    if v.is_finite() && (0.0..=0.95).contains(&v) {
+                                        let updated = cmd_settings.update(|s| {
+                                            s.gyro_smoothing = v;
+                                        });
+                                        let _ = save_settings_file(&cmd_data_dir, updated);
+                                        println!(
+                                            "[TUNING] Gyro smoothing set to {:.2} (live & saved).",
+                                            updated.gyro_smoothing
+                                        );
+                                    } else {
+                                        println!("[TUNING] Smoothing must be in 0.0..=0.95 (e.g. `smooth 0.25`).");
+                                    }
+                                } else {
+                                    println!("[TUNING] Invalid number '{arg}'. Usage: `smooth 0.25`");
+                                }
+                            }
+                            "deadzone" | "dz" => {
+                                if arg.is_empty() {
+                                    let dz = cmd_settings.load().stick_deadzone;
+                                    println!(
+                                        "[TUNING] Gamepad stick deadzone: {:.2} ({:.0}%) (use `deadzone <0.0..0.5>`)",
+                                        dz,
+                                        dz * 100.0
+                                    );
+                                } else if let Ok(v) = arg.parse::<f32>() {
+                                    if v.is_finite() && (0.0..=0.5).contains(&v) {
+                                        let updated = cmd_settings.update(|s| {
+                                            s.stick_deadzone = v;
+                                        });
+                                        let _ = save_settings_file(&cmd_data_dir, updated);
+                                        println!(
+                                            "[TUNING] Gamepad stick deadzone set to {:.2} ({:.0}%) (live & saved).",
+                                            updated.stick_deadzone,
+                                            updated.stick_deadzone * 100.0
+                                        );
+                                    } else {
+                                        println!("[TUNING] Stick deadzone must be in 0.0..=0.5 (e.g. `deadzone 0.1`).");
+                                    }
+                                } else {
+                                    println!("[TUNING] Invalid number '{arg}'. Usage: `deadzone 0.1`");
+                                }
+                            }
+                            "reset-settings" => {
+                                let updated = cmd_settings.update(|s| {
+                                    *s = InjectionSettings::default();
+                                });
+                                let _ = save_settings_file(&cmd_data_dir, updated);
+                                println!("[TUNING] Reset all sensitivity/deadzone settings to defaults (live & saved).");
+                                print_tuning_settings(updated);
                             }
                             "list" | "ls" => print_paired_devices(&cmd_store),
                             "pair" | "qr" => {
@@ -659,13 +918,33 @@ fn main() {
                                     s.last_buttons,
                                 );
                             }
+                            "firewall" => {
+                                println!("=== Windows Firewall (Run in Administrator PowerShell) ===");
+                                println!(
+                                    "  New-NetFirewallRule -DisplayName \"MobilePad UDP {udp}\" -Direction Inbound -Protocol UDP -LocalPort {udp} -Action Allow -Profile Private",
+                                    udp = cmd_udp_port
+                                );
+                                println!(
+                                    "  New-NetFirewallRule -DisplayName \"MobilePad TCP {tcp}\" -Direction Inbound -Protocol TCP -LocalPort {tcp} -Action Allow -Profile Private",
+                                    tcp = cmd_tcp_port
+                                );
+                                println!("(Allows inbound UDP input and TCP pairing on Private Wi-Fi/USB tether networks.)\n");
+                            }
                             "help" | "?" => {
                                 println!("Commands:");
                                 println!("  mode [mk|gamepad]   Show or switch active injection mode");
+                                println!("  settings            Show all live PC sensitivity & deadzone values");
+                                println!("  sens [0.05..20.0]   Show or set mouse touchpad sensitivity live");
+                                println!("  gyro [xy | x y]     Show or set gyro sensitivity (counts/deg) live");
+                                println!("  gyro-dz [0..20]     Show or set gyro stillness deadzone (deg/s)");
+                                println!("  smooth [0..0.95]    Show or set gyro low-pass smoothing (0 = off)");
+                                println!("  deadzone [0..0.5]   Show or set gamepad stick deadzone");
+                                println!("  reset-settings      Reset all sensitivity/deadzone values to defaults");
                                 println!("  pair [ip]           Show a fresh pairing QR code (optional IP override)");
                                 println!("  list                Show all paired devices");
                                 println!("  revoke <num|id>     Revoke a paired device immediately");
                                 println!("  stats               Show live receiver packet counters");
+                                println!("  firewall            Show Windows Firewall Private-network allow commands");
                                 println!("  quit                Exit cleanly");
                             }
                             "quit" | "exit" => {

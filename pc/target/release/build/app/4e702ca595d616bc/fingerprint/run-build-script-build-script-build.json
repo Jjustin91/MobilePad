@@ -1,0 +1,1 @@
+{"rustc":16385448910752380894,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[1322478694103194923,"build_script_build",false,9100413515427699081]],"local":[{"RerunIfChanged":{"output":"release\\build\\app/4e702ca595d616bc\\run\\stdout","paths":["assets/mobilepad.ico","assets/mobilepad.rc"]}}],"rustflags":[],"config":0,"compile_kind":0}

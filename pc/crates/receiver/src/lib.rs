@@ -13,7 +13,7 @@ pub mod keyring;
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,7 +29,8 @@ pub use gamepad::{
 #[cfg(windows)]
 pub use gamepad::ViGEmGamepad;
 pub use inject::{
-    InjectionMode, InjectionSettings, InputInjector, ModeSwitchingInjector, NoopInjector,
+    AtomicInjectionSettings, InjectionMode, InjectionSettings, InputInjector,
+    ModeSwitchingInjector, NoopInjector,
 };
 #[cfg(windows)]
 pub use inject::{HybridInjector, WindowsSendInputInjector};
@@ -42,6 +43,12 @@ use std::sync::atomic::AtomicUsize;
 
 /// Failsafe idle timeout from SPEC sections 5 & 9.
 pub const FAILSAFE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Small UDP receive socket buffer (SPEC section 9: prevent stale packets from queuing).
+pub const UDP_RECV_BUFFER_BYTES: i32 = 16_384;
+
+/// DSCP EF (46 << 2 = 0xB8) IP_TOS value matching Android SenderThread.
+pub const DSCP_EF_TOS: i32 = 0xB8;
 
 /// Debug-only fault injection settings (SPEC section 11). Compiled out in `--release`.
 #[cfg(debug_assertions)]
@@ -111,7 +118,6 @@ impl XorShift64 {
 }
 
 /// Lock-free atomic statistics updated by the receiver hot path and read off-thread.
-#[derive(Default)]
 pub struct ReceiverStats {
     pub input_packets: AtomicU64,
     pub injected_events: AtomicU64,
@@ -123,6 +129,9 @@ pub struct ReceiverStats {
     pub last_seq: AtomicU16,
     pub priority_elevated: AtomicBool,
     pub timer_period_set: AtomicBool,
+    pub pinned_core: AtomicI32,
+    pub rcvbuf_bytes: AtomicI32,
+    pub ip_tos: AtomicI32,
     #[cfg(debug_assertions)]
     pub fault_dropped: AtomicU64,
     #[cfg(debug_assertions)]
@@ -131,6 +140,34 @@ pub struct ReceiverStats {
     pub fault_reordered: AtomicU64,
     #[cfg(debug_assertions)]
     pub debug_ring_dropped: AtomicU64,
+}
+
+impl Default for ReceiverStats {
+    fn default() -> Self {
+        Self {
+            input_packets: AtomicU64::new(0),
+            injected_events: AtomicU64::new(0),
+            echo_replies: AtomicU64::new(0),
+            invalid_packets: AtomicU64::new(0),
+            stale_packets: AtomicU64::new(0),
+            failsafe_resets: AtomicU64::new(0),
+            last_buttons: AtomicU64::new(0),
+            last_seq: AtomicU16::new(0),
+            priority_elevated: AtomicBool::new(false),
+            timer_period_set: AtomicBool::new(false),
+            pinned_core: AtomicI32::new(-1),
+            rcvbuf_bytes: AtomicI32::new(0),
+            ip_tos: AtomicI32::new(-1),
+            #[cfg(debug_assertions)]
+            fault_dropped: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            fault_duplicated: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            fault_reordered: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            debug_ring_dropped: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Snapshot of receiver statistics for display off the hot path.
@@ -146,6 +183,9 @@ pub struct ReceiverStatsSnapshot {
     pub last_seq: u16,
     pub priority_elevated: bool,
     pub timer_period_set: bool,
+    pub pinned_core: i32,
+    pub rcvbuf_bytes: i32,
+    pub ip_tos: i32,
     #[cfg(debug_assertions)]
     pub fault_dropped: u64,
     #[cfg(debug_assertions)]
@@ -167,6 +207,9 @@ impl ReceiverStats {
             last_seq: self.last_seq.load(Ordering::Relaxed),
             priority_elevated: self.priority_elevated.load(Ordering::Relaxed),
             timer_period_set: self.timer_period_set.load(Ordering::Relaxed),
+            pinned_core: self.pinned_core.load(Ordering::Relaxed),
+            rcvbuf_bytes: self.rcvbuf_bytes.load(Ordering::Relaxed),
+            ip_tos: self.ip_tos.load(Ordering::Relaxed),
             #[cfg(debug_assertions)]
             fault_dropped: self.fault_dropped.load(Ordering::Relaxed),
             #[cfg(debug_assertions)]
@@ -314,6 +357,85 @@ fn elevate_current_thread_priority() -> bool {
     false
 }
 
+/// Optionally pin the dedicated receiver thread to a specific logical CPU core (SPEC section 9).
+#[cfg(windows)]
+fn pin_current_thread_to_core(core_index: usize) -> bool {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    if core_index >= (usize::BITS as usize) {
+        return false;
+    }
+    let mask = 1usize << core_index;
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
+}
+
+#[cfg(not(windows))]
+fn pin_current_thread_to_core(_core_index: usize) -> bool {
+    false
+}
+
+/// Configure a small UDP receive buffer (`SO_RCVBUF = 16 KB`) and DSCP EF (`IP_TOS = 0xB8`).
+/// Returns `(actual_rcvbuf_bytes, actual_ip_tos_or_neg1)`.
+#[cfg(windows)]
+fn configure_udp_socket(socket: &UdpSocket) -> (i32, i32) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        getsockopt, setsockopt, IPPROTO_IP, IP_TOS, SOCKET, SOL_SOCKET, SO_RCVBUF,
+    };
+
+    let sock = SOCKET(socket.as_raw_socket() as usize);
+
+    // 1. Keep receive queue small so stale packets don't accumulate (SPEC section 9)
+    let rcvbuf_req = UDP_RECV_BUFFER_BYTES.to_ne_bytes();
+    unsafe {
+        let _ = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, Some(&rcvbuf_req));
+    }
+    let mut rcvbuf_out = [0u8; 4];
+    let mut rcvbuf_len = rcvbuf_out.len() as i32;
+    let actual_rcvbuf = unsafe {
+        if getsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            windows::core::PSTR(rcvbuf_out.as_mut_ptr()),
+            &mut rcvbuf_len,
+        ) == 0
+        {
+            i32::from_ne_bytes(rcvbuf_out)
+        } else {
+            0
+        }
+    };
+
+    // 2. Mark outgoing echo replies with DSCP EF (0xB8) where OS policy permits
+    let tos_req = DSCP_EF_TOS.to_ne_bytes();
+    unsafe {
+        let _ = setsockopt(sock, IPPROTO_IP.0, IP_TOS, Some(&tos_req));
+    }
+    let mut tos_out = [0u8; 4];
+    let mut tos_len = tos_out.len() as i32;
+    let actual_tos = unsafe {
+        if getsockopt(
+            sock,
+            IPPROTO_IP.0,
+            IP_TOS,
+            windows::core::PSTR(tos_out.as_mut_ptr()),
+            &mut tos_len,
+        ) == 0
+        {
+            i32::from_ne_bytes(tos_out)
+        } else {
+            -1
+        }
+    };
+
+    (actual_rcvbuf, actual_tos)
+}
+
+#[cfg(not(windows))]
+fn configure_udp_socket(_socket: &UdpSocket) -> (i32, i32) {
+    (0, -1)
+}
+
 /// Configuration for [`UdpReceiver`].
 #[derive(Clone)]
 pub struct ReceiverConfig {
@@ -321,6 +443,8 @@ pub struct ReceiverConfig {
     pub key_ring: Arc<KeyRing>,
     pub inject: bool,
     pub settings: InjectionSettings,
+    /// Optional logical CPU core index to pin the receiver thread (`SetThreadAffinityMask`).
+    pub pin_core: Option<usize>,
     #[cfg(debug_assertions)]
     pub fault: FaultInjectionConfig,
 }
@@ -338,6 +462,7 @@ impl ReceiverConfig {
             key_ring,
             inject: true,
             settings: InjectionSettings::default(),
+            pin_core: None,
             #[cfg(debug_assertions)]
             fault: FaultInjectionConfig::default(),
         }
@@ -374,10 +499,13 @@ impl UdpReceiver {
     ) -> io::Result<Self> {
         let socket = UdpSocket::bind(config.bind_addr)?;
         socket.set_read_timeout(Some(FAILSAFE_TIMEOUT))?;
+        let (actual_rcvbuf, actual_tos) = configure_udp_socket(&socket);
         let local_addr = socket.local_addr()?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(ReceiverStats::default());
+        stats.rcvbuf_bytes.store(actual_rcvbuf, Ordering::Relaxed);
+        stats.ip_tos.store(actual_tos, Ordering::Relaxed);
 
         #[cfg(debug_assertions)]
         let (debug_tx, debug_rx) = debug_ring::channel();
@@ -385,6 +513,7 @@ impl UdpReceiver {
         let thread_stop = Arc::clone(&stop);
         let thread_stats = Arc::clone(&stats);
         let key_ring = Arc::clone(&config.key_ring);
+        let pin_core = config.pin_core;
         #[cfg(debug_assertions)]
         let fault = config.fault;
 
@@ -400,6 +529,14 @@ impl UdpReceiver {
                 thread_stats
                     .priority_elevated
                     .store(elevated, Ordering::Relaxed);
+
+                if let Some(core_idx) = pin_core {
+                    if pin_current_thread_to_core(core_idx) {
+                        thread_stats
+                            .pinned_core
+                            .store(core_idx as i32, Ordering::Relaxed);
+                    }
+                }
 
                 receiver_loop(
                     socket,
@@ -476,8 +613,8 @@ fn handle_echo_request(
 ) {
     let reply = Packet::echo_reply(pkt.seq, pkt.ts_us);
     encode_into(&reply, key, reply_buf);
+    stats.echo_replies.fetch_add(1, Ordering::Release);
     let _ = socket.send_to(reply_buf, src);
-    stats.echo_replies.fetch_add(1, Ordering::Relaxed);
 
     #[cfg(debug_assertions)]
     {
@@ -1600,6 +1737,37 @@ mod tests {
             let g = pad_rec.lock().unwrap();
             assert!(g.resets >= 1, "expected stick-only failsafe neutral reset");
             assert_eq!(g.last_report, GamepadReport::default());
+        }
+
+        rx.stop_and_join();
+    }
+
+    /// M7 Acceptance Test: Receiver thread priority, optional core affinity, and small UDP SO_RCVBUF.
+    #[test]
+    fn m7_receiver_thread_priority_affinity_and_socket_tuning() {
+        let key = SessionKey::m0_test_key();
+        let mut cfg = ReceiverConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), key);
+        cfg.pin_core = Some(0);
+
+        let rx = UdpReceiver::start_with_injector(cfg, NoopInjector).unwrap();
+        let addr = rx.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        sync_barrier(&client, addr, &key, 1);
+
+        let snap = rx.stats().snapshot();
+        #[cfg(windows)]
+        {
+            assert!(snap.priority_elevated, "TIME_CRITICAL priority must be active");
+            assert!(snap.timer_period_set, "1 ms timer period must be active");
+            assert_eq!(snap.pinned_core, 0, "receiver thread should pin to core 0");
+            assert!(
+                snap.rcvbuf_bytes >= UDP_RECV_BUFFER_BYTES,
+                "unexpected SO_RCVBUF: {}",
+                snap.rcvbuf_bytes
+            );
         }
 
         rx.stop_and_join();
