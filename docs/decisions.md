@@ -173,6 +173,10 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** Added `AtomicInjectionSettings` (six `AtomicU32` bit-packed `f32`s + monotonic `AtomicU64` version) shared between the UDP receiver hot path, PC interactive CLI (`sens`, `gyro`, `gyro-dz`, `smooth`, `deadzone`, `settings`, `reset-settings`), and TCP control channel (`SETTINGS {"device_id","proof",...}` verified with the paired HKDF-SHA256 proof; `HELLO` `OK` now also returns active tuning values). Values sanitize safely and persist in `<data_dir>/settings.tsv`. Phone `SettingsModal` displays live thumb-friendly controls synced over debounced TCP 47800.
 - **Why:** Preserves `SPEC.md` §4 rules 4 & 5 completely — zero locking/allocation on the UDP receiver hot path (one `Acquire` load of `version` per packet) and 100% of mouse/gyro/deadzone math remains on the PC while giving players instant tuning from either phone or PC without disconnecting.
 
+### 34. Lock-free native WASD joystick counter-strafe (instant stop on release)
+- **Decision:** Implemented `WasdCounterStrafe` inside `mobilepad-native` (Kotlin) driven strictly by `TYPE_JOYSTICK` elements with `ACTION_WASD`, tracking X (`A`/`D`) and Y (`W`/`S`) axes independently with a `75 ms` minimum-hold filter and configurable `20–150 ms` opposite-key brake pulse (`0 ms` = OFF by default). Uses `InputEngine`'s existing lock-free `tapButtons` / `SenderThread.expireTaps` nanosecond deadline timer with strict pre-cancel / static-set / post-cancel / trigger ordering so opposing keys (`W`+`S` or `A`+`D`) never overlap or gap on the wire.
+- **Why:** Keeps counter-strafing isolated to WASD joysticks (never misfiring on regular keyboard buttons or chat), adds zero allocations/locks/threads on the hot path, and remains OFF by default with clear competitive anti-cheat guidance in Settings.
+
 
 
 
