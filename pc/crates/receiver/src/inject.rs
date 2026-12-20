@@ -519,31 +519,35 @@ mod win_impl {
             }
         }
 
-        // 3. Combined relative mouse+gyro move + L/R/M mouse button transitions
-        let mut mouse_flags = MOUSE_EVENT_FLAGS(0);
-        if mouse_dx != 0 || mouse_dy != 0 {
-            mouse_flags |= MOUSEEVENTF_MOVE;
+        // 3. Relative mouse+gyro movement as its own entry inside the single SendInput batch
+        //    (avoids Pointer Lock / RawInput quirks when combining MOVE with LEFTDOWN/RIGHTDOWN)
+        if (mouse_dx != 0 || mouse_dy != 0) && count < MAX_BATCH_INPUTS {
+            batch[count] = make_mouse_input(mouse_dx, mouse_dy, 0, MOUSEEVENTF_MOVE);
+            count += 1;
         }
+
+        // 4. L/R/M mouse button transitions
+        let mut mouse_btn_flags = MOUSE_EVENT_FLAGS(0);
         if (delta.buttons_pressed & (1u64 << buttons::MOUSE_LEFT)) != 0 {
-            mouse_flags |= MOUSEEVENTF_LEFTDOWN;
+            mouse_btn_flags |= MOUSEEVENTF_LEFTDOWN;
         }
         if (delta.buttons_released & (1u64 << buttons::MOUSE_LEFT)) != 0 {
-            mouse_flags |= MOUSEEVENTF_LEFTUP;
+            mouse_btn_flags |= MOUSEEVENTF_LEFTUP;
         }
         if (delta.buttons_pressed & (1u64 << buttons::MOUSE_RIGHT)) != 0 {
-            mouse_flags |= MOUSEEVENTF_RIGHTDOWN;
+            mouse_btn_flags |= MOUSEEVENTF_RIGHTDOWN;
         }
         if (delta.buttons_released & (1u64 << buttons::MOUSE_RIGHT)) != 0 {
-            mouse_flags |= MOUSEEVENTF_RIGHTUP;
+            mouse_btn_flags |= MOUSEEVENTF_RIGHTUP;
         }
         if (delta.buttons_pressed & (1u64 << buttons::MOUSE_MIDDLE)) != 0 {
-            mouse_flags |= MOUSEEVENTF_MIDDLEDOWN;
+            mouse_btn_flags |= MOUSEEVENTF_MIDDLEDOWN;
         }
         if (delta.buttons_released & (1u64 << buttons::MOUSE_MIDDLE)) != 0 {
-            mouse_flags |= MOUSEEVENTF_MIDDLEUP;
+            mouse_btn_flags |= MOUSEEVENTF_MIDDLEUP;
         }
-        if mouse_flags.0 != 0 && count < MAX_BATCH_INPUTS {
-            batch[count] = make_mouse_input(mouse_dx, mouse_dy, 0, mouse_flags);
+        if mouse_btn_flags.0 != 0 && count < MAX_BATCH_INPUTS {
+            batch[count] = make_mouse_input(0, 0, 0, mouse_btn_flags);
             count += 1;
         }
 
@@ -918,7 +922,7 @@ mod tests {
 
         let mut batch = [INPUT::default(); MAX_BATCH_INPUTS];
         let n = build_windows_inputs(&delta, delta.mouse_dx, delta.mouse_dy, &mut batch);
-        assert_eq!(n, 5);
+        assert_eq!(n, 6);
 
         assert_eq!(batch[0].r#type, INPUT_KEYBOARD);
         unsafe {
@@ -939,22 +943,29 @@ mod tests {
         unsafe {
             assert_eq!(batch[2].Anonymous.mi.dx, 12);
             assert_eq!(batch[2].Anonymous.mi.dy, -8);
-            assert_eq!(
-                batch[2].Anonymous.mi.dwFlags,
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTUP
-            );
+            assert_eq!(batch[2].Anonymous.mi.dwFlags, MOUSEEVENTF_MOVE);
         }
 
         assert_eq!(batch[3].r#type, INPUT_MOUSE);
         unsafe {
-            assert_eq!(batch[3].Anonymous.mi.mouseData, 1);
-            assert_eq!(batch[3].Anonymous.mi.dwFlags, MOUSEEVENTF_XDOWN);
+            assert_eq!(batch[3].Anonymous.mi.dx, 0);
+            assert_eq!(batch[3].Anonymous.mi.dy, 0);
+            assert_eq!(
+                batch[3].Anonymous.mi.dwFlags,
+                MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTUP
+            );
         }
 
         assert_eq!(batch[4].r#type, INPUT_MOUSE);
         unsafe {
-            assert_eq!(batch[4].Anonymous.mi.mouseData as i32, 240);
-            assert_eq!(batch[4].Anonymous.mi.dwFlags, MOUSEEVENTF_WHEEL);
+            assert_eq!(batch[4].Anonymous.mi.mouseData, 1);
+            assert_eq!(batch[4].Anonymous.mi.dwFlags, MOUSEEVENTF_XDOWN);
+        }
+
+        assert_eq!(batch[5].r#type, INPUT_MOUSE);
+        unsafe {
+            assert_eq!(batch[5].Anonymous.mi.mouseData as i32, 240);
+            assert_eq!(batch[5].Anonymous.mi.dwFlags, MOUSEEVENTF_WHEEL);
         }
     }
 

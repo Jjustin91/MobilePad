@@ -177,6 +177,10 @@ This file records decisions made where `SPEC.md` left implementation details ope
 - **Decision:** Implemented `WasdCounterStrafe` inside `mobilepad-native` (Kotlin) driven strictly by `TYPE_JOYSTICK` elements with `ACTION_WASD`, tracking X (`A`/`D`) and Y (`W`/`S`) axes independently with a `75 ms` minimum-hold filter and configurable `20–150 ms` opposite-key brake pulse (`0 ms` = OFF by default). Uses `InputEngine`'s existing lock-free `tapButtons` / `SenderThread.expireTaps` nanosecond deadline timer with strict pre-cancel / static-set / post-cancel / trigger ordering so opposing keys (`W`+`S` or `A`+`D`) never overlap or gap on the wire.
 - **Why:** Keeps counter-strafing isolated to WASD joysticks (never misfiring on regular keyboard buttons or chat), adds zero allocations/locks/threads on the hot path, and remains OFF by default with clear competitive anti-cheat guidance in Settings.
 
+### 35. Multi-touch Look Pad stability & zero-tearing mouse motion
+- **Decision:** Enforced single-finger ownership on `TYPE_TOUCHPAD` (ignoring accidental 2nd/palm touches while aiming), processed active Look Pad pointers continuously during `ACTION_POINTER_DOWN`/`ACTION_POINTER_UP` with a zero-lag capacitive crosstalk spike guard (`TouchpadFilter`), packed `mouseX`/`mouseY` into one atomic 64-bit `AtomicLong` (`mouseXY`) to eliminate diagonal tearing across UDP packets, offloaded button haptics asynchronously via a preallocated `Runnable` (plus a Settings toggle), throttled redundant joystick `invalidate()` redraws to ≥ 2% knob travel, and separated `MOUSEEVENTF_MOVE` from mouse button flags inside PC `SendInput`'s single batched call.
+- **Why:** Eliminates Look Pad stutters, freezes, diagonal staircasing, and capacitive aim spikes when pressing multiple buttons simultaneously during fast FPS gameplay.
+
 
 
 
